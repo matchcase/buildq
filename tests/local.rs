@@ -332,19 +332,39 @@ fn history_ties_and_damage() {
 #[test]
 fn priority_session_and_fds() {
     let f = Fixture::new();
+    // Default invocation must enforce at least the nice-10 floor.
+    f.run(
+        &[
+            "--",
+            "python3",
+            "-c",
+            "import os; p=os.getpriority(os.PRIO_PROCESS, 0); assert p>=10, p",
+        ],
+        0,
+    );
+    // Use getpriority() directly: Darwin's nice(0) returns 0 on success when
+    // Python is built without HAVE_BROKEN_NICE, and setpriority() sets an
+    // absolute floor even if the test runner starts at a negative nice value.
     let script = r#"import os
 assert os.getsid(0)==os.getpgrp()==os.getpid()
-assert os.nice(0)>=15
+p=os.getpriority(os.PRIO_PROCESS, 0)
+assert p>=15, p
 if os.path.isdir('/proc/self/fd'):
     for name in os.listdir('/proc/self/fd'):
         try: link=os.readlink('/proc/self/fd/'+name)
         except OSError: continue
         assert not link.endswith(('.job','queue.lock')), link
 "#;
-    let mut nice = std::process::Command::new("nice");
-    f.setup(&mut nice);
+    let launcher = r#"import os, sys
+cur=os.getpriority(os.PRIO_PROCESS, 0)
+if cur < 15:
+    os.setpriority(os.PRIO_PROCESS, 0, 15)
+os.execv(sys.argv[1], sys.argv[1:])
+"#;
+    let mut py = std::process::Command::new("python3");
+    f.setup(&mut py);
     expect(
-        nice.args(["-n", "15", BIN, "--", "python3", "-c", script]),
+        py.args(["-c", launcher, BIN, "--", "python3", "-c", script]),
         0,
     );
 }

@@ -36,41 +36,6 @@ pub fn check(a: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn separator_after_value_flag() {
-        for flag in VALUE.split_whitespace() {
-            check(&["cargo", "test", flag, "--", "one", "two"].map(OsString::from)).unwrap();
-        }
-    }
-    #[test]
-    fn filters() {
-        for flag in VALUE.split_whitespace() {
-            for sub in ["test", "t", "bench"] {
-                let mut a: Vec<_> = [
-                    "/bin/cargo",
-                    "+stable",
-                    sub,
-                    flag,
-                    "x",
-                    "--color=never",
-                    "-pfoo",
-                    "one",
-                    "--",
-                    "two",
-                ]
-                .map(OsString::from)
-                .into();
-                check(&a).unwrap();
-                a.insert(7, "extra".into());
-                assert_eq!(check(&a).unwrap_err().0, 2);
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Cargo {
     pub detected: bool,
@@ -230,4 +195,39 @@ pub fn inspect(a: &[OsString], deny: &[String]) -> Result<Cargo> {
     let words: Vec<_> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
     inspect_words(&words, deny, &mut policy, 0)?;
     Ok(policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn separator_after_value_flag() {
+        for flag in VALUE.split_whitespace() {
+            check(&["cargo", "test", flag, "--", "one", "two"].map(OsString::from)).unwrap();
+        }
+    }
+    #[test]
+    fn filters() {
+        for flag in VALUE.split_whitespace() {
+            for sub in ["test", "t", "bench"] {
+                let mut a: Vec<_> = [
+                    "/bin/cargo",
+                    "+stable",
+                    sub,
+                    flag,
+                    "x",
+                    "--color=never",
+                    "-pfoo",
+                    "one",
+                    "--",
+                    "two",
+                ]
+                .map(OsString::from)
+                .into();
+                check(&a).unwrap();
+                a.insert(7, "extra".into());
+                assert_eq!(check(&a).unwrap_err().0, 2);
+            }
+        }
+    }
 }
