@@ -233,6 +233,56 @@ impl Store {
         }
         Ok(())
     }
+    // A bootstrap can be interrupted before it has a generation. The
+    // capacity lock serializes publication across every mirror in this base.
+    // Preserve even malformed generation names that match a candidate nonce.
+    fn sweep_bootstraps(&self, now: f64) -> Result<()> {
+        let bin = match self.base.dir(".bin", false) {
+            Ok(bin) => bin,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        bin.secure(0o077)?;
+        let mut protected = std::collections::HashSet::new();
+        for name in self.base.names()? {
+            let Some(k) = name.to_str().filter(|s| valid_key(s)) else {
+                continue;
+            };
+            let mirror = self.base.dir(k, false)?;
+            let gens = mirror.dir("generations", false)?;
+            for name in gens.names()? {
+                let Some(name) = name.to_str() else { continue };
+                let n = name
+                    .strip_prefix(".trash-")
+                    .or_else(|| name.strip_prefix(".reserve-"))
+                    .unwrap_or(name);
+                if hex(n) {
+                    protected.insert(n.to_owned());
+                }
+            }
+        }
+        for name in bin.names()? {
+            let Some(name) = name.to_str() else { continue };
+            let Some(nonce) = [".tmp-", "pin-", "link-"]
+                .iter()
+                .find_map(|prefix| name.strip_prefix(prefix))
+                .filter(|s| hex(s))
+            else {
+                continue;
+            };
+            if protected.contains(nonce) {
+                continue;
+            }
+            let Ok(file) = bootstrap_file(&bin, name) else {
+                continue;
+            };
+            // rsync preserves the local mtime, so age by inode change time.
+            if now - file.metadata()?.ctime() as f64 >= 3600. && take(&file)? {
+                bin.remove(name, false)?;
+            }
+        }
+        Ok(())
+    }
     fn reservations(&self) -> Result<u128> {
         let mut total = 0u128;
         for name in self.base.names()? {
@@ -499,13 +549,69 @@ pub fn take(f: &File) -> Result<bool> {
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
+// The client knows the claim token only after a successful reservation.
+// Acquire in normal order without blocking cleanup behind an active owner.
+pub fn abandon(base: &str, key: &str, nonce: &str, claim: &str) -> Result<()> {
+    if !hex(claim) || !hex(nonce) {
+        return Err(usage("invalid upload token"));
+    }
+    let s = Store::open(base, key, false)?;
+    let m = s.mirror.lockfile(".lock")?;
+    let b = s.base.lockfile(".capacity.lock")?;
+    if !take(&m)? || !take(&b)? {
+        return Err(temp("busy mirror"));
+    }
+    let g = s.generation(nonce)?;
+    let l = g.read("lease")?;
+    if !take(&l)? {
+        return Err(temp("busy upload"));
+    }
+    let o = Owner::read(&g, key, nonce)?;
+    s.identity(&o.plan, false)?;
+    if !matches!(o.phase, Phase::Reserved | Phase::Ready)
+        || o.plan.policy.remote_base != base
+        || o.claim.as_deref() != Some(claim)
+        || o.ticket.is_some()
+        || !o.groups_gone()
+    {
+        return Err(temp("invalid or consumed claim"));
+    }
+    s.discard(nonce, &g)
+}
+
+// The status executable and a pin may legitimately be hard links.
+fn bootstrap_file(bin: &Dir, name: &str) -> Result<File> {
+    let f = fs::openat(bin.as_raw_fd(), &fs::cstr(name.as_ref())?, libc::O_RDONLY)?;
+    let m = f.metadata()?;
+    fs::owned(&m)?;
+    if !m.is_file() || m.dev() != bin.0.metadata()?.dev() {
+        return Err(temp("invalid bootstrap file"));
+    }
+    Ok(f)
+}
 pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
     let s = Store::open(&p.policy.remote_base, &p.key, true)?;
+    // A reservation can wait on the worktree lock for longer than the
+    // expiry window. Protect this pre-publication pin from other mirrors.
+    let _pin = if p.policy.remote_bin == "auto" {
+        let bin = s.base.dir(".bin", false)?;
+        bin.secure(0o077)?;
+        let f = bootstrap_file(&bin, &format!("pin-{}", p.nonce))?;
+        if !take(&f)? {
+            return Err(temp("busy bootstrap pin"));
+        }
+        Some(f)
+    } else {
+        None
+    };
     let mut retry = true;
     let _locks = loop {
         let locks = s.locks(ev)?;
         s.identity(&p, true)?;
         s.sweep()?;
+        if let Err(e) = s.sweep_bootstraps(logs::now()) {
+            warn(format!("bootstrap cleanup deferred: {}", e.1));
+        }
         match s.check(&p.policy, p.estimate, true, None, ev) {
             Ok(()) => break locks,
             Err(e) if e.0 == 75 && retry => {
@@ -653,4 +759,47 @@ pub fn receive(
         let _ = s.discard(nonce, &g);
     }
     result
+}
+
+#[test]
+fn orphaned_bootstraps_expire_without_unpinning_other_generations() {
+    let path = env::temp_dir().join(format!("bootstrap-{}", fs::random().unwrap()));
+    std::fs::create_dir(&path).unwrap();
+    let base = Dir::open(&path, false).unwrap();
+    let bin = base.dir(".bin", true).unwrap();
+    let key = key("box", "/work");
+    let mirror = base.dir(&key, true).unwrap();
+    let gens = mirror.dir("generations", true).unwrap();
+    let s = Store {
+        path: path.clone(),
+        base,
+        mirror,
+        gens,
+        key,
+    };
+    let stale = fs::random().unwrap();
+    for prefix in [".tmp-", "link-", "pin-"] {
+        bin.new_file(format!("{prefix}{stale}")).unwrap();
+    }
+    let busy = format!("pin-{}", fs::random().unwrap());
+    let held = bin.new_file(&busy).unwrap();
+    assert!(take(&held).unwrap());
+    let active = fs::random().unwrap();
+    let other = s.base.dir(super::key("box", "/other"), true).unwrap();
+    other
+        .dir("generations", true)
+        .unwrap()
+        .mkdir(&active)
+        .unwrap();
+    let protected = format!("pin-{active}");
+    bin.new_file(&protected).unwrap();
+    bin.new_file("buildq").unwrap();
+    s.sweep_bootstraps(logs::now()).unwrap();
+    assert_eq!(bin.names().unwrap().len(), 6);
+    s.sweep_bootstraps(logs::now() + 3601.).unwrap();
+    assert_eq!(bin.names().unwrap().len(), 3);
+    for name in ["buildq", &busy, &protected] {
+        bin.read(name).unwrap();
+    }
+    std::fs::remove_dir_all(path).unwrap();
 }

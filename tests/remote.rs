@@ -16,6 +16,10 @@ with open("calls", "a") as out:
     print(json.dumps(args), file=out)
 i = args.index("buildbox.example.com")
 op = " ".join(args[i+1:])
+if os.getenv("FAIL_PRE_RECEIVER") and "--remote-run receive" in op:
+    sys.exit(23)
+if os.getenv("FAIL_PUBLISH") and " --remote-run probe)" in op:
+    sys.exit(69)
 if op.endswith("--remote-run run"):
     if os.getenv("PAUSE_CLAIM"):
         Path("uploaded").touch()
@@ -810,4 +814,79 @@ fn interrupted_phases_require_unambiguous_receiver_state() {
         expect(remote(&f).arg("true"), 0);
         assert_eq!(g.exists(), phase == "receiving", "{phase}");
     }
+}
+
+#[test]
+fn failed_bootstraps_and_unstarted_uploads_leave_no_private_files() {
+    let f = fixture();
+    let cfg = BASE.replace("'path'", "'auto'");
+    f.write("config", &cfg);
+    let bin = f.path("home/buildq-remote/.bin");
+    expect(remote(&f).env("FAIL_PUBLISH", "1").arg("true"), 69);
+    assert_eq!(bin.read_dir().unwrap().count(), 0);
+    f.write(
+        "config",
+        &cfg.replace("max_base_gb=2", "max_base_gb=0.000001"),
+    );
+    expect(remote(&f).arg("true"), 75);
+    assert!(bin.join("buildq").is_file());
+    assert_eq!(bin.read_dir().unwrap().count(), 1);
+    f.write("config", &cfg);
+    expect(remote(&f).env("FAIL_PRE_RECEIVER", "1").arg("true"), 75);
+    assert_eq!(
+        mirrors(&f).join("generations").read_dir().unwrap().count(),
+        0
+    );
+    assert!(bin.join("buildq").is_file());
+    assert_eq!(bin.read_dir().unwrap().count(), 1);
+    // No job reached admission, so read-only status reports a missing queue.
+    let rows = f.json(&["status", "--json"]);
+    assert!(
+        rows["queues"][1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.queue")
+    );
+    assert_eq!(rows["queues"][1]["readable"], false);
+    assert!(!f.path("home/buildq-remote/.queue").exists());
+}
+
+#[test]
+fn abandonment_requires_the_unused_claim_and_a_free_lease() {
+    use std::io::Write;
+    let f = fixture();
+    expect(remote(&f).env("BAD_FRAME", "1").arg("true"), 75);
+    let parent = mirrors(&f).join("generations");
+    let g = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+    let owner: serde_json::Value =
+        serde_json::from_slice(&fs::read(g.join("owner.json")).unwrap()).unwrap();
+    let claim = owner["claim"].as_str().unwrap();
+    let abandon = |token: &str| {
+        let data = serde_json::to_vec(&(
+            "buildq-remote",
+            &owner["plan"]["key"],
+            &owner["plan"]["nonce"],
+            token,
+        ))
+        .unwrap();
+        let mut c = f
+            .cmd()
+            .args(["--remote-run", "abandon"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        input.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+        input.write_all(&data).unwrap();
+        c.wait().unwrap().code()
+    };
+    assert_eq!(abandon(&"0".repeat(32)), Some(75));
+    let lease = fs::File::open(g.join("lease")).unwrap();
+    lease.try_lock().unwrap();
+    assert_eq!(abandon(claim), Some(75));
+    assert!(g.exists());
+    drop(lease);
+    assert_eq!(abandon(claim), Some(0));
+    assert!(!g.exists());
 }

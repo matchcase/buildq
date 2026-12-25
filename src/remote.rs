@@ -509,20 +509,24 @@ pub fn submit(s: &Settings, name: &str, a: Vec<OsString>, ev: &mut Events) -> Re
         .iter()
         .filter_map(|k| env::var_os(k).map(|s| (k.clone(), s.into_vec())))
         .collect();
-    let bin = bootstrap(&p, &nonce, ev)?;
+    let (bin, tokens) = match open_upload(&p, &plan, &env, ev) {
+        Ok(session) => session,
+        Err(e) => {
+            // No run was dispatched. Clean only this invocation's private
+            // bootstrap names. A disconnected client falls back to sweeping.
+            if p.remote_bin == "auto" && ev.signal.is_none() {
+                let mut cmd = String::from("set -e;");
+                for part in p.remote_base.split('/').chain([".bin"]) {
+                    let part = shell(part);
+                    cmd += &format!(" test ! -L ./{part} || exit 1; cd ./{part};");
+                }
+                cmd += &format!(" rm -f .tmp-{nonce} link-{nonce} pin-{nonce}");
+                let _ = probe(&p, &cmd, false, ev);
+            }
+            return Err(e);
+        }
+    };
     let operation = |op: &str| ssh(&p, &format!("{bin} --remote-run {op}"), false);
-    let reserve = operation("reserve");
-    let mut t = Task::new(&reserve, &env, Kind::Reserve);
-    t.input = stream::frame(&plan)?;
-    let reply = t.run(ev)?;
-    if reply.code != 0 {
-        return Err(temp("remote reservation failed"));
-    }
-    let tokens: Tokens =
-        serde_json::from_slice(&reply.out).map_err(|_| temp("invalid reservation response"))?;
-    if !hex(&tokens.receipt) || !hex(&tokens.claim) {
-        return Err(temp("invalid reservation tokens"));
-    }
     let receiver = format!(
         "--rsync-path={bin} --remote-run receive {} {} {nonce} {}",
         shell(&p.remote_base),
@@ -554,23 +558,56 @@ pub fn submit(s: &Settings, name: &str, a: Vec<OsString>, ev: &mut Events) -> Re
         root.display(),
         p.host
     ));
-    upload(&p, args, root.parent().unwrap(), ev)?;
-    warn(format!(
-        "transfer finished in {:.2}s",
-        start.elapsed().as_secs_f64()
-    ));
-    let req = Request {
-        plan,
-        claim: tokens.claim,
-        argv: a.into_iter().map(OsString::into_vec).collect(),
-        env: forward,
-        release,
-        terminal: io::stdout().is_terminal(),
+    let key = plan.key.clone();
+    let prepare = (|| {
+        upload(&p, args, root.parent().unwrap(), ev)?;
+        warn(format!(
+            "transfer finished in {:.2}s",
+            start.elapsed().as_secs_f64()
+        ));
+        let req = Request {
+            plan,
+            claim: tokens.claim.clone(),
+            argv: a.into_iter().map(OsString::into_vec).collect(),
+            env: forward,
+            release,
+            terminal: io::stdout().is_terminal(),
+        };
+        stream::frame(&req)
+    })();
+    let input = match prepare {
+        Ok(input) => input,
+        Err(e) => {
+            // Only the holder of the unused claim can relinquish an upload.
+            // Once dispatch starts, the outcome may be uncertain. Never
+            // attempt to roll back a potentially queued or running command.
+            let cleanup = operation("abandon");
+            let mut t = Task::new(&cleanup, &env, Kind::Probe);
+            t.input = stream::frame(&(&p.remote_base, key, nonce, tokens.claim))?;
+            let _ = t.run(ev);
+            return Err(e);
+        }
     };
     let run = operation("run");
     let mut t = Task::new(&run, &env, Kind::Run);
-    t.input = stream::frame(&req)?;
+    t.input = input;
     Ok(t.run(ev)?.code)
+}
+fn open_upload(p: &Profile, plan: &Plan, env: &Env, ev: &mut Events) -> Result<(String, Tokens)> {
+    let bin = bootstrap(p, &plan.nonce, ev)?;
+    let reserve = ssh(p, &format!("{bin} --remote-run reserve"), false);
+    let mut t = Task::new(&reserve, env, Kind::Reserve);
+    t.input = stream::frame(plan)?;
+    let reply = t.run(ev)?;
+    if reply.code != 0 {
+        return Err(temp("remote reservation failed"));
+    }
+    let tokens: Tokens =
+        serde_json::from_slice(&reply.out).map_err(|_| temp("invalid reservation response"))?;
+    if !hex(&tokens.receipt) || !hex(&tokens.claim) {
+        return Err(temp("invalid reservation tokens"));
+    }
+    Ok((bin, tokens))
 }
 pub fn entry(args: &[OsString], ev: &mut Events) -> Result<u8> {
     let a: Vec<_> = args
@@ -588,6 +625,12 @@ pub fn entry(args: &[OsString], ev: &mut Events) -> Result<u8> {
             ev.control = true;
             let reply = storage::reserve(p, ev)?;
             writeln!(io::stdout(), "{}", serde_json::to_string(&reply)?)?;
+            Ok(0)
+        }
+        ["abandon"] => {
+            let (base, key, nonce, claim): (String, String, String, String) =
+                stream::request(ev, stream::stdin_file()?)?;
+            storage::abandon(&base, &key, &nonce, &claim)?;
             Ok(0)
         }
         ["receive", base, key, nonce, token, rest @ ..] => {
