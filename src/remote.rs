@@ -596,7 +596,7 @@ pub fn entry(args: &[OsString], ev: &mut Events) -> Result<u8> {
         ["run"] => {
             let mut req: Request = stream::request(ev, stream::stdin_file()?)?;
             req.validate()?;
-            stream::begin()?;
+            stream::begin();
             ev.control = true;
             execute::run(req, ev)
         }

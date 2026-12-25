@@ -300,7 +300,8 @@ fn cloexec(fd: RawFd) -> io::Result<()> {
     cv(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
     Ok(())
 }
-pub fn nonblock(fd: RawFd) -> io::Result<()> {
+pub fn nonblock(private_pipe: &File) -> io::Result<()> {
+    let fd = private_pipe.as_raw_fd();
     unsafe {
         let flags = cv(libc::fcntl(fd, libc::F_GETFL))?;
         cv(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
@@ -728,7 +729,7 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
         a[5].to_string_lossy().parse().unwrap_or_default(),
     )?;
     if let Some((lease, read)) = remote {
-        stream::begin()?;
+        stream::begin();
         let restored = (|| {
             let mut req: remote::Request = stream::request(ev, read)?;
             req.validate()?;

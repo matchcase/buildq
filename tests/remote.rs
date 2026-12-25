@@ -31,6 +31,17 @@ if op.endswith("--remote-run run"):
         os.write(1, b"\x04\x00\x00\x00\x01\x00" * 2)
         sys.exit(0)
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL":"C"}
+if op.endswith("--remote-run run") and os.getenv("CHECK_FLAGS"):
+    import fcntl, subprocess
+    def flags(): return [fcntl.fcntl(i, fcntl.F_GETFL) for i in range(3)]
+    before=flags()
+    p=subprocess.Popen(["sh","-c",op],env=env)
+    for _ in range(1000):
+        if Path("running").exists(): break
+        if p.poll() is not None: sys.exit(40)
+        time.sleep(.01)
+    Path("flags").write_text(json.dumps([before, flags()]))
+    sys.exit(p.wait())
 os.execve("/bin/sh", ["sh", "-c", op], env)
 "#;
 const BASE: &str = "[remotes.box]\nhost='buildbox.example.com'\nremote_bin='path'\nsync_mode='cwd'\nmin_free_gb=0\nmin_mem_gb=0\nmax_base_gb=2\n";
@@ -673,4 +684,45 @@ os.kill(supervisor,signal.SIGKILL)
     until(|| unsafe { libc::kill(-leader, 0) } != 0);
     expect(remote(&f).arg("true"), 0);
     assert!(!g.exists());
+}
+
+#[test]
+fn streaming_preserves_inherited_status_flags_while_running() {
+    use std::os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    };
+    let f = fixture();
+    let (_r1, out) = UnixStream::pair().unwrap();
+    let (_r2, err) = UnixStream::pair().unwrap();
+    let flags = || [&out, &err].map(|s| unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) });
+    let before = flags();
+    let mut c = remote(&f).env("CHECK_FLAGS","1")
+        .args(["sh","-c",r#"touch "$HOME/running"; while [ ! -e "$HOME/go" ]; do sleep .05; done; echo out; echo err >&2"#])
+        .stdout(OwnedFd::from(out.try_clone().unwrap()))
+        .stderr(OwnedFd::from(err.try_clone().unwrap()))
+        .spawn().unwrap();
+    until(|| fs::read(f.path("home/flags")).is_ok_and(|v| !v.is_empty()));
+    let during = flags();
+    f.write("home/go", "");
+    assert!(c.wait().unwrap().success());
+    let [initial, active]: [Vec<i32>; 2] =
+        serde_json::from_slice(&fs::read(f.path("home/flags")).unwrap()).unwrap();
+    assert_eq!(initial, active);
+    assert_eq!(before, during);
+    assert_eq!(before, flags());
+}
+#[test]
+fn stalled_output_does_not_trap_the_relay() {
+    let f = fixture();
+    let mut child = remote(&f)
+        .args(["python3", "-c", "import os; os.write(1,b'x'*(400*1024))"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Keep the reader alive without draining it through the entire tail deadline.
+    let _reader = child.stdout.take().unwrap();
+    until(|| child.try_wait().unwrap().is_some());
+    assert_eq!(child.wait().unwrap().code(), Some(75));
 }

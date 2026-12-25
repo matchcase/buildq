@@ -17,22 +17,41 @@ struct Sink {
 }
 impl Sink {
     fn flush(&mut self, fd: i32) {
-        if self.broken || self.sent == self.data.len() {
-            return;
-        }
-        let buf = &self.data[self.sent..];
-        // Nonblocking writes use only the remaining initialized portion of the buffer.
-        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
-        if n > 0 {
-            self.sent += n as usize;
-            if self.sent == self.data.len() {
-                self.sent = 0;
-                self.data.clear()
+        // dup/fork share status flags with the caller. Poll before each bounded
+        // write instead of changing O_NONBLOCK on a borrowed description.
+        for _ in 0..16 {
+            if self.broken || self.sent == self.data.len() {
+                return;
             }
-        } else if !matches!(
-            io::Error::last_os_error().kind(),
-            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-        ) {
+            let mut ready = pollfd(fd, libc::POLLOUT);
+            // One initialized pollfd. A full pipe defers output to the next pump.
+            let n = unsafe { libc::poll(&mut ready, 1, 0) };
+            if n == 0 || (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
+            {
+                return;
+            }
+            if ready.revents & libc::POLLOUT != 0 {
+                let buf = &self.data[self.sent..];
+                // The initialized slice stays alive throughout the write.
+                let n =
+                    unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len().min(libc::PIPE_BUF)) };
+                if n > 0 {
+                    self.sent += n as usize;
+                    if self.sent == self.data.len() {
+                        self.sent = 0;
+                        self.data.clear()
+                    }
+                    continue;
+                }
+                if n < 0
+                    && matches!(
+                        io::Error::last_os_error().kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    )
+                {
+                    return;
+                }
+            }
             self.broken = true;
             self.data.clear();
             self.sent = 0
@@ -54,10 +73,8 @@ impl Sink {
     }
 }
 thread_local! {static FRAMES:RefCell<Option<Sink>>=const {RefCell::new(None)};}
-pub fn begin() -> Result<()> {
-    nonblock(1)?;
+pub fn begin() {
     FRAMES.set(Some(Sink::default()));
-    Ok(())
 }
 pub fn diagnostic(s: &str) -> bool {
     FRAMES.with_borrow_mut(|v| {
@@ -100,11 +117,14 @@ pub fn frame(data: &impl Serialize) -> Result<Vec<u8>> {
     Ok(v)
 }
 pub fn request<T: serde::de::DeserializeOwned>(ev: &mut Events, mut f: File) -> Result<T> {
-    nonblock(f.as_raw_fd())?;
     let mut read = |mut b: &mut [u8]| -> Result<()> {
         while !b.is_empty() {
             ev.check()?;
-            ev.pump(250, &mut [pollfd(f.as_raw_fd(), libc::POLLIN)]);
+            let mut ready = [pollfd(f.as_raw_fd(), libc::POLLIN)];
+            ev.pump(250, &mut ready);
+            if ready[0].revents == 0 {
+                continue;
+            }
             match f.read(b) {
                 Ok(0) => return Err(temp("connection closed during request")),
                 Ok(n) => b = &mut b[n..],
@@ -167,16 +187,6 @@ impl Decoder {
         }
     }
 }
-struct Flags(Vec<(i32, i32)>);
-impl Drop for Flags {
-    fn drop(&mut self) {
-        for &(fd, flags) in self.0.iter().rev() {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFL, flags);
-            }
-        }
-    }
-}
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Helper,
@@ -217,23 +227,13 @@ impl<'a> Task<'a> {
         let (input, w) = supervise::pipe()?;
         let (out, stdout) = supervise::pipe()?;
         let (err, stderr) = supervise::pipe()?;
-        let mut flags = Flags(Vec::new());
-        if remote {
-            for fd in [1, 2] {
-                let old = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                if old >= 0 {
-                    flags.0.push((fd, old));
-                    nonblock(fd)?
-                }
-            }
-        }
         let mut writer = (!self.input.is_empty()).then_some(w);
         if let Some(w) = &writer {
-            nonblock(w.as_raw_fd())?
+            nonblock(w)?
         }
         let mut pipes = [Some(out), Some(err)];
         for f in pipes.iter().flatten() {
-            nonblock(f.as_raw_fd())?
+            nonblock(f)?
         }
         let inherit = matches!(kind, Kind::Run | Kind::Reserve | Kind::Upload);
         let mut stdio = [
