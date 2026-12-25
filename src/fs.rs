@@ -46,7 +46,7 @@ pub fn cstr(s: &OsStr) -> io::Result<CString> {
     CString::new(s.as_bytes()).map_err(Into::into)
 }
 fn child(s: &OsStr) -> io::Result<CString> {
-    if s == "" || s == "." || s == ".." || s.as_bytes().contains(&b'/') {
+    if s.is_empty() || s == "." || s == ".." || s.as_bytes().contains(&b'/') {
         return Err(io::Error::other("unsafe path component"));
     }
     cstr(s)

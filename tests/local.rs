@@ -141,6 +141,7 @@ fn fail_closed_even_for_nested_and_waiting() {
         }
         drop(bad);
     }
+    assert_eq!(waiting.wait().unwrap().code(), Some(1));
     drop(head);
     assert!(!f.path("work/ran").exists());
     f.run(&["true"], 0);

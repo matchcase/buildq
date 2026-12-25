@@ -192,8 +192,8 @@ struct Exec {
     paths: Vec<CString>,
     _args: Vec<CString>,
     _env: Vec<CString>,
-    argv: Vec<*const i8>,
-    envp: Vec<*const i8>,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
 }
 impl Exec {
     fn new(a: &[OsString], env: &Env) -> io::Result<Self> {
@@ -297,6 +297,17 @@ pub fn spawn(
     stdio: [RawFd; 3],
     handoff: &[RawFd],
 ) -> Result<i32> {
+    spawn_at(ev, a, env, stdio, handoff, None)
+}
+pub fn spawn_at(
+    ev: &mut Events,
+    a: &[OsString],
+    env: &Env,
+    stdio: [RawFd; 3],
+    handoff: &[RawFd],
+    cwd: Option<&std::path::Path>,
+) -> Result<i32> {
+    let cwd = cwd.map(|p| fs::cstr(p.as_os_str())).transpose()?;
     let e = Exec::new(a, env)?;
     let (mut r, w) = pipe()?;
     let err = w.as_raw_fd();
@@ -308,6 +319,11 @@ pub fn spawn(
         unsafe {
             disposition();
             let mut ok = libc::setsid() != -1;
+            if let Some(p) = &cwd
+                && ok
+            {
+                ok = libc::chdir(p.as_ptr()) == 0
+            }
             for (dest, &src) in stdio.iter().enumerate() {
                 if ok && src >= 0 {
                     ok = libc::dup2(src, dest as i32) >= 0
@@ -457,33 +473,62 @@ pub fn submit(s: &Settings, lane: &str, a: Vec<OsString>, ev: &mut Events) -> Re
     Gate::new(lane)?;
     let q = LanePaths::writable(s, lane)?;
     let t = queue::enqueue(&q, ev, a, s.cwd.clone(), s.remote, |_| Ok(()))?;
+    handoff(q, t, ev, None)
+}
+use crate::remote::{self, Claim, stream};
+use std::io::Write;
+pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim>) -> Result<u8> {
     let mut start = || -> Result<i32> {
         t.wait(&q, ev)?;
         let f = t.file.as_raw_fd();
         let d = q.dir.as_raw_fd();
-        let args = [
+        let mut args = vec![
             env::current_exe()?.into_os_string(),
             "--supervise".into(),
             f.to_string().into(),
             d.to_string().into(),
             t.name.clone().into(),
             q.path.clone().into(),
-            lane.into(),
+            q.lane.clone().into(),
             t.ahead.to_string().into(),
         ];
-        spawn(ev, &args, &env::vars_os().collect(), [-1; 3], &[f, d])
+        let mut pass = vec![f, d];
+        if let Some(c) = &claim {
+            let data = stream::frame(&c.req)?;
+            let (r, mut w) = pipe()?;
+            for fd in [c.lease.as_raw_fd(), r.as_raw_fd()] {
+                pass.push(fd);
+                args.push(fd.to_string().into())
+            }
+            stream::before_handoff()?;
+            let pid = spawn(ev, &args, &env::vars_os().collect(), [-1; 3], &pass)?;
+            drop(r);
+            let _ = w.write_all(&data);
+            stream::detach();
+            ev.control = false;
+            Ok(pid)
+        } else {
+            spawn(ev, &args, &env::vars_os().collect(), [-1; 3], &pass)
+        }
     };
     let pid = match start() {
         Ok(p) => p,
-        Err(e) => return Ok(t.abort(&q, ev, e)),
+        Err(e) => {
+            let code = t.abort(&q, ev, e);
+            if let Some(c) = &mut claim {
+                c.cleanup()
+            }
+            return Ok(code);
+        }
     };
+    drop(claim);
     drop(t);
     drop(q);
     ev.marker = None;
     monitor(ev, pid, Mode::Relay, idle)
 }
 pub fn supervisor(a: &[OsString], ev: &mut Events) -> Result<u8> {
-    if a.len() != 6 {
+    if !matches!(a.len(), 6 | 8) {
         return Err(usage("private supervisor entry"));
     }
     let fd = |i: usize| {
@@ -510,6 +555,27 @@ pub fn supervisor(a: &[OsString], ev: &mut Events) -> Result<u8> {
         a[2].to_string_lossy().into_owned(),
         a[5].to_string_lossy().parse().unwrap_or_default(),
     )?;
+    if a.len() == 8 {
+        let (l, r) = (fd(6)?, fd(7)?);
+        if l == r || [f, d].contains(&l) || [f, d].contains(&r) {
+            return Err(usage("duplicate handoff descriptor"));
+        }
+        cloexec(l)?;
+        cloexec(r)?;
+        // Private request and lease are distinct inherited descriptors.
+        let (lease, read) = unsafe { (File::from_raw_fd(l), File::from_raw_fd(r)) };
+        stream::begin()?;
+        let restored = (|| {
+            let mut req: remote::Request = stream::request(ev, read)?;
+            req.validate()?;
+            ev.control = true;
+            Claim::open(req, Some(lease))
+        })();
+        return match restored {
+            Ok(c) => remote::supervise_job(q, t, ev, c),
+            Err(e) => stream::finish(t.abort(&q, ev, e)),
+        };
+    }
     if let Err(e) = t.promote(&q, ev) {
         return Ok(t.abort(&q, ev, e));
     }

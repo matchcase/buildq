@@ -6,6 +6,7 @@ mod error;
 mod fs;
 mod logs;
 mod queue;
+mod remote;
 mod supervise;
 use cli::Action;
 use error::*;
@@ -17,6 +18,9 @@ fn run() -> Result<u8> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.first().is_some_and(|x| x == "--supervise") {
         return supervise::supervisor(&args[1..], &mut supervise::Events::new()?);
+    }
+    if args.first().is_some_and(|x| x == "--remote-run") {
+        return remote::entry(&args[1..], &mut supervise::Events::new()?);
     }
     let cli = cli::parse(args)?;
     let lane = &cli.lane;
@@ -35,7 +39,7 @@ fn run() -> Result<u8> {
     match cli.action {
         Action::Print(_) => unreachable!(),
         Action::Run(a, None) => supervise::submit(&s, lane, a, ev),
-        Action::Run(_, Some(_)) => Err(usage("unknown remote profile")),
+        Action::Run(a, Some(p)) => remote::submit(&s, &p, a, ev),
         Action::Wait(sel) => queue::wait(
             &queue::LanePaths::writable(&s, lane)?,
             ev,
@@ -43,10 +47,12 @@ fn run() -> Result<u8> {
         ),
         Action::Cancel(sel) => queue::cancel(&queue::LanePaths::writable(&s, lane)?, ev, &sel),
         Action::Logs { last, json } => logs::show(&s, lane, last, json),
-        Action::Status {
-            local: _,
-            all,
-            json,
-        } => cli::status(queue::snapshots(&s, lane, all, ev)?, json),
+        Action::Status { local, all, json } => {
+            let mut rows = queue::snapshots(&s, lane, all, ev)?;
+            if !local && !s.remote {
+                remote::observe(&s, &mut rows, ev)?
+            }
+            cli::status(rows, json)
+        }
     }
 }

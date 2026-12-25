@@ -1,0 +1,498 @@
+//! Per-base capacity accounting and generation state machine.
+use super::*;
+use std::fs::TryLockError;
+use supervise::{alive, process_start};
+pub fn home() -> Result<PathBuf> {
+    let home = config::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or(config::account_home()?);
+    if !home.is_absolute() {
+        return Err(usage("invalid remote home"));
+    }
+    Ok(home)
+}
+pub fn walk(start: &Dir, rel: &str, create: bool) -> Result<Dir> {
+    if !relative(rel) {
+        return Err(usage("invalid managed path"));
+    }
+    let mut d = Dir(start.0.try_clone()?);
+    for c in rel.split('/') {
+        d = d.dir(c, create)?;
+        if create {
+            d.secure(0o022)?
+        }
+    }
+    Ok(d)
+}
+pub fn enter(d: &Dir) -> Result<()> {
+    // Pin the checked directory rather than resolving a second pathname.
+    fs::cv(unsafe { libc::fchdir(d.as_raw_fd()) })?;
+    Ok(())
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Reserved,
+    Receiving,
+    Ready,
+    Claimed,
+    Running,
+    Terminal,
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Process {
+    pub pid: i32,
+    start: Option<u64>,
+}
+impl Process {
+    pub fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            start: process_start(pid),
+        }
+    }
+    pub fn this() -> Self {
+        Self::new(std::process::id() as i32)
+    }
+    fn gone(&self) -> bool {
+        alive(self.pid, self.start) == Some(false)
+    }
+    fn group_gone(&self) -> bool {
+        self.pid > 1
+            && unsafe { libc::kill(-self.pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owner {
+    pub plan: Plan,
+    uid: u32,
+    dev: u64,
+    ino: u64,
+    pub phase: Phase,
+    pub time: f64,
+    pub bytes: u64,
+    pub holder: Process,
+    pub receiver: Option<Process>,
+    pub job: Option<Process>,
+    pub ticket: Option<String>,
+    receipt: Option<String>,
+    pub claim: Option<String>,
+}
+impl Owner {
+    pub fn save(&mut self, d: &Dir, phase: Phase) -> Result<()> {
+        self.phase = phase;
+        self.time = logs::now();
+        self.holder = Process::this();
+        d.atomic("owner.json", &serde_json::to_vec(self)?)?;
+        Ok(())
+    }
+    pub fn read(d: &Dir, key: &str, nonce: &str) -> Result<Self> {
+        let mut o: Self = serde_json::from_reader(d.read("owner.json")?)?;
+        o.plan.validate()?;
+        let m = d.0.metadata()?;
+        if o.uid != fs::uid()
+            || o.dev != m.dev()
+            || o.ino != m.ino()
+            || o.plan.nonce != nonce
+            || o.plan.key != key
+        {
+            return Err(temp("generation identity changed"));
+        }
+        Ok(o)
+    }
+    pub fn expired(&self) -> bool {
+        logs::now() - self.time >= 3600.
+    }
+}
+pub struct Store {
+    pub path: PathBuf,
+    pub base: Dir,
+    pub mirror: Dir,
+    pub gens: Dir,
+    pub key: String,
+}
+fn valid_key(k: &str) -> bool {
+    k.rsplit_once('-').is_some_and(|(name, hash)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            && hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+impl Store {
+    pub fn open(base: &str, key: &str, create: bool) -> Result<Self> {
+        if !valid_key(key) || !relative(base) {
+            return Err(usage("invalid remote base or key"));
+        }
+        let home = home()?;
+        let path = home.join(base);
+        let base = walk(&Dir::open(&home, false)?, base, create)?;
+        base.secure(0o077)?;
+        let mirror = base.dir(key, create)?;
+        mirror.secure(0o077)?;
+        let gens = mirror.dir("generations", create)?;
+        let dev = base.0.metadata()?.dev();
+        if mirror.0.metadata()?.dev() != dev || gens.0.metadata()?.dev() != dev {
+            return Err(temp("managed storage must occupy one filesystem"));
+        }
+        Ok(Self {
+            base,
+            path,
+            mirror,
+            gens,
+            key: key.into(),
+        })
+    }
+    pub fn generation(&self, n: &str) -> Result<Dir> {
+        if !hex(n) {
+            return Err(usage("invalid nonce"));
+        }
+        let d = self.gens.dir(n, false)?;
+        d.secure(0o077)?;
+        if d.0.metadata()?.dev() != self.base.0.metadata()?.dev() {
+            return Err(temp("invalid generation device"));
+        }
+        Ok(d)
+    }
+    pub fn lock(&self, ev: &mut Events) -> Result<File> {
+        let f = self.mirror.lockfile(".lock")?;
+        ev.lock(&f)?;
+        Ok(f)
+    }
+    fn locks(&self, ev: &mut Events) -> Result<(File, File)> {
+        let mut announced = false;
+        loop {
+            ev.check()?;
+            let m = self.mirror.lockfile(".lock")?;
+            let b = self.base.lockfile(".capacity.lock")?;
+            if take(&m)? && take(&b)? {
+                ev.check()?;
+                return Ok((m, b));
+            }
+            drop((m, b));
+            if !announced {
+                warn("waiting for remote mirror or capacity lock");
+                announced = true
+            }
+            ev.sleep(50)?
+        }
+    }
+    fn identity(&self, p: &Plan, create: bool) -> Result<()> {
+        let identity = serde_json::to_vec(&(&p.profile, &p.root))?;
+        match self.mirror.read(".identity") {
+            Ok(mut f) => {
+                let mut data = vec![];
+                std::io::Read::read_to_end(&mut f, &mut data)?;
+                if data != identity {
+                    return Err(temp("worktree key collision"));
+                }
+            }
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                self.mirror.atomic(".identity", &identity)?
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+    fn reservations(&self) -> Result<u128> {
+        let mut total = 0u128;
+        for name in self.base.names()? {
+            let Some(k) = name.to_str().filter(|s| valid_key(s)) else {
+                continue;
+            };
+            let m = self.base.dir(k, false)?;
+            let g = m.dir("generations", false)?;
+            for n in g.names()? {
+                let Some(n) = n.to_str().filter(|n| hex(n)) else {
+                    continue;
+                };
+                total += Owner::read(&g.dir(n, false)?, k, n)?.bytes as u128;
+            }
+        }
+        Ok(total)
+    }
+    pub fn check(
+        &self,
+        p: &Profile,
+        additional: u64,
+        project: bool,
+        ev: &mut Events,
+    ) -> Result<()> {
+        let reserved = if project {
+            self.reservations()
+                .map_err(|e| temp(format!("reservation accounting failed: {}", e.1)))?
+                + additional as u128
+        } else {
+            0
+        };
+        if p.min_free_gb > 0. {
+            let free =
+                disk::free(&self.path).map_err(|e| temp(format!("capacity probe failed: {e}")))?;
+            if (free as f64) < p.min_free_gb * GB + reserved as f64 {
+                return Err(temp(format!(
+                    "insufficient remote capacity: {:.2} GB free, {:.2} GB reserved, floor {} GB. Clean up storage.",
+                    free as f64 / GB,
+                    reserved as f64 / GB,
+                    p.min_free_gb
+                )));
+            }
+        }
+        if p.max_base_gb > 0. {
+            let mut env: Env = env::vars_os().collect();
+            env.insert("LC_ALL".into(), "C".into());
+            let args = [
+                "du".into(),
+                "-skx".into(),
+                self.path.clone().into_os_string(),
+            ];
+            let out = Task::new(&args, &env, Kind::Helper)
+                .run(ev)
+                .map_err(|e| if e.0 >= 128 { e } else { temp(e.1) })?;
+            let used = std::str::from_utf8(&out.out)
+                .ok()
+                .and_then(|s| {
+                    s.split_whitespace()
+                        .next()?
+                        .parse::<u128>()
+                        .ok()?
+                        .checked_mul(1024)
+                })
+                .filter(|_| out.code == 0)
+                .ok_or_else(|| temp("remote usage measurement failed"))?;
+            if used.saturating_add(reserved) as f64 > p.max_base_gb * GB {
+                return Err(temp(format!(
+                    "quota exceeded: {:.2} GB used, {:.2} GB reserved, budget {} GB. Remove unused files.",
+                    used as f64 / GB,
+                    reserved as f64 / GB,
+                    p.max_base_gb
+                )));
+            }
+        }
+        Ok(())
+    }
+    fn removable(&self, o: &Owner) -> bool {
+        match o.phase {
+            Phase::Reserved | Phase::Ready => o.expired(),
+            Phase::Terminal => true,
+            _ => {
+                if !o.holder.gone()
+                    || [&o.receiver, &o.job]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| !p.gone() || !p.group_gone())
+                {
+                    return false;
+                }
+                if o.phase == Phase::Receiving && o.receiver.is_none() {
+                    return false;
+                }
+                if let Some(ticket) = &o.ticket {
+                    match self.base.dir(".queue", false).and_then(|d| d.read(ticket)) {
+                        Ok(f) => matches!(f.try_lock(), Ok(())),
+                        Err(e) => e.kind() == io::ErrorKind::NotFound,
+                    }
+                } else {
+                    o.phase != Phase::Running
+                }
+            }
+        }
+    }
+    pub fn sweep(&self) -> Result<()> {
+        for name in self.gens.names()? {
+            let Some(n) = name.to_str() else { continue };
+            let nonce = n.strip_prefix(".trash-").unwrap_or(n);
+            if !hex(nonce) {
+                continue;
+            }
+            let Ok(d) = self.gens.dir(n, false) else {
+                continue;
+            };
+            let Ok(l) = d.read("lease") else { continue };
+            if !take(&l)? {
+                continue;
+            }
+            let Ok(o) = Owner::read(&d, &self.key, nonce) else {
+                continue;
+            };
+            if !self.removable(&o) || self.identity(&o.plan, false).is_err() {
+                continue;
+            }
+            self.discard(n, &d)?
+        }
+        Ok(())
+    }
+    pub fn discard(&self, n: &str, d: &Dir) -> Result<()> {
+        let trash = if n.starts_with(".trash-") {
+            n.into()
+        } else {
+            let dest = format!(".trash-{n}");
+            if !fs::same(&self.gens.dir(n, false)?.0.metadata()?, &d.0.metadata()?) {
+                return Err(temp("generation changed before cleanup"));
+            }
+            self.gens.rename(n, &dest)?;
+            dest
+        };
+        clear(d, true)?;
+        self.gens.remove(trash, true)?;
+        Ok(())
+    }
+}
+fn clear(d: &Dir, top: bool) -> Result<()> {
+    let mut names = d.names()?;
+    if top {
+        names.sort_by_key(|x| matches!(x.to_str(), Some("lease" | "owner.json")))
+    }
+    for n in names {
+        match d.dir(&n, false) {
+            Ok(child) => {
+                if child.0.metadata()?.dev() != d.0.metadata()?.dev() {
+                    return Err(temp("refusing cleanup across mount"));
+                }
+                clear(&child, false)?;
+                d.remove(n, true)?
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                d.remove(n, false)?
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+pub fn take(f: &File) -> Result<bool> {
+    match f.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
+    let s = Store::open(&p.policy.remote_base, &p.key, true)?;
+    let mut retry = true;
+    let _locks = loop {
+        let locks = s.locks(ev)?;
+        s.identity(&p, true)?;
+        s.sweep()?;
+        match s.check(&p.policy, p.estimate, true, ev) {
+            Ok(()) => break locks,
+            Err(e) if e.0 == 75 && retry => {
+                drop(locks);
+                retry = false;
+                for n in s.base.names()? {
+                    if let Some(k) = n.to_str().filter(|k| valid_key(k) && *k != p.key)
+                        && let Ok(other) = Store::open(&p.policy.remote_base, k, false)
+                    {
+                        let m = other.mirror.lockfile(".lock")?;
+                        let b = s.base.lockfile(".capacity.lock")?;
+                        if take(&m)? && take(&b)? {
+                            other.sweep()?
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    ev.check()?;
+    s.gens.mkdir(&p.nonce)?;
+    let g = s.generation(&p.nonce)?;
+    let _lease = g.new_file("lease")?;
+    let m = g.0.metadata()?;
+    let tokens = Tokens {
+        receipt: fs::random()?,
+        claim: fs::random()?,
+    };
+    let mut o = Owner {
+        uid: fs::uid(),
+        dev: m.dev(),
+        ino: m.ino(),
+        bytes: p.estimate,
+        plan: p,
+        phase: Phase::Reserved,
+        time: 0.,
+        holder: Process::this(),
+        receiver: None,
+        job: None,
+        ticket: None,
+        receipt: Some(tokens.receipt.clone()),
+        claim: Some(tokens.claim.clone()),
+    };
+    o.save(&g, Phase::Reserved)?;
+    Ok(tokens)
+}
+fn receiver_args(a: &[&str]) -> bool {
+    let ["--server", flags, options @ .., ".", "partial"] = a else {
+        return false;
+    };
+    let Some((opts, features)) = flags.strip_prefix('-').and_then(|s| s.split_once("e.")) else {
+        return false;
+    };
+    opts.bytes().all(|b| b"logtprcR".contains(&b))
+        && b"rcR".iter().all(|c| opts.as_bytes().contains(c))
+        && features.bytes().all(|b| b"iLsfxCIvu".contains(&b))
+        && options == ["--safe-links"]
+}
+pub fn receive(
+    base: &str,
+    key: &str,
+    nonce: &str,
+    token: &str,
+    a: &[&str],
+    ev: &mut Events,
+) -> Result<u8> {
+    if !hex(token) || !receiver_args(a) {
+        return Err(usage("invalid rsync receiver arguments"));
+    }
+    let s = Store::open(base, key, false)?;
+    let _locks = s.locks(ev)?;
+    let g = s.generation(nonce)?;
+    let l = g.read("lease")?;
+    if !take(&l)? {
+        return Err(temp("busy upload"));
+    }
+    let mut o = Owner::read(&g, key, nonce)?;
+    s.identity(&o.plan, false)?;
+    if o.phase != Phase::Reserved
+        || o.expired()
+        || o.receipt.as_deref() != Some(token)
+        || o.plan.policy.remote_base != base
+    {
+        return Err(temp("invalid or expired receipt"));
+    }
+    o.receipt = None;
+    o.save(&g, Phase::Receiving)?;
+    let result = (|| {
+        s.check(&o.plan.policy, 0, true, ev)?;
+        g.mkdir("partial")?;
+        enter(&g)?;
+        let mut args = vec![OsString::from("rsync")];
+        args.extend(strings(a));
+        let pid = supervise::spawn(ev, &args, &transport_env(), [-1; 3], &[])?;
+        o.receiver = Some(Process::new(pid));
+        let written = o.save(&g, Phase::Receiving);
+        if written.is_err() {
+            supervise::send(-pid, libc::SIGKILL)
+        }
+        let code = supervise::monitor(ev, pid, supervise::Mode::Group, supervise::idle)?;
+        written?;
+        ev.check()?;
+        if code != 0 {
+            return Err(temp("rsync verification failed"));
+        }
+        o.bytes = 0;
+        o.receiver = None;
+        o.save(&g, Phase::Receiving)?;
+        s.check(&o.plan.policy, 0, true, ev)?;
+        g.rename("partial", "input")?;
+        o.save(&g, Phase::Ready)?;
+        Ok(0)
+    })();
+    if result.is_err() {
+        let _ = s.discard(nonce, &g);
+    }
+    result
+}

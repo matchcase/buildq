@@ -13,6 +13,9 @@ pub fn fail(s: impl Into<String>) -> Error {
     Error(1, s.into())
 }
 pub fn warn(s: impl std::fmt::Display) {
+    if crate::remote::stream::diagnostic(&s.to_string()) {
+        return;
+    }
     let _ = writeln!(io::stderr(), "buildq: {s}");
 }
 impl Error {
