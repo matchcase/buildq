@@ -500,3 +500,234 @@ Use a bounded heap for finite N. Show ID, outcome, exit, wait/run duration,
 command and directory. `--json` returns a JSON array of full records.
 Missing history is empty. Warn and skip bad individual records, returning
 1 for an incomplete view. No state setup, fallback, writes or SSH.
+
+## Remote profiles
+
+Choose one user file in order, honoring a nonempty `BUILDQ_CONFIG`, then
+`$XDG_CONFIG_HOME/buildq/config.toml` when the root is absolute, then
+`~/.config/buildq/config.toml`. An explicit missing file is an error.
+An absent default means no profiles. Validate UTF-8 TOML with unknown
+keys denied. Missing profiles or invalid configuration fail a remote
+submission before SSH. A status config error becomes a diagnostic beside
+the local results. Never let profile parsing block a local build.
+
+```toml
+[remotes.gpu-host]
+host = "buildbox.example.com"
+remote_base = "buildq-remote"
+ssh_args = ["-p", "22"]
+sync_mode = "git-worktree"
+sync_excludes = ["dist/", "artifacts/"]
+extra_paths = ["../shared-lib"]
+forward_env = ["RUSTFLAGS", "RUSTDOCFLAGS", "RUST_BACKTRACE", "RUST_LOG", "RUST_TEST_THREADS", "CARGO_TERM_COLOR"]
+min_free_gb = 30
+max_base_gb = 150
+min_mem_gb = 8
+nice = 19
+jobs = 12
+deny_subcommands = ["run", "r"]
+remote_bin = "auto"
+cargo_target_dir = "target"
+cargo_fetch = true
+```
+
+Profile names follow lane syntax. The example opts into a specific resource
+budget and synchronization policy. Defaults are defined below.
+
+| Fields | Defaults and validation |
+| --- | --- |
+| `host`, `remote_base` | Require a DNS name or SSH destination with optional login, no option prefixes, spaces or shell syntax. Base defaults to `buildq-remote`, a normalized relative path below the remote account home. |
+| `ssh_args` | Empty argv array. Accept validated port, identity and login options and safe connection settings. Reject commands, forwarding, alternate transports, stdin redirection and overrides of required SSH options. |
+| `sync_mode` | `git-worktree` uses the entire working tree. `cwd` uses just the current directory. |
+| `sync_excludes`, `extra_paths` | Empty arrays. Add exclusions to built-ins. Extra files/directories resolve relative to the source root and retain their sibling layout. |
+| `forward_env` | Default to the six names in the example. Explicit lists replace defaults. Only present keys travel. Reject invalid names, loader injection variables and overrides of PATH, HOME, queue and transport controls. |
+| `min_free_gb`, `max_base_gb`, `min_mem_gb` | Default 30, 150 and 8 decimal GB respectively. Finite nonnegative values, zero disables that gate. |
+| `nice`, `jobs` | Default 19 and 12. Accept integers 10–19 and positive job counts. Set `CARGO_BUILD_JOBS`. [Explicit Cargo flags can override it](https://doc.rust-lang.org/cargo/reference/config.html#buildjobs). |
+| `deny_subcommands` | Default empty. Normalize common Cargo aliases and check every detected invocation. |
+| `remote_bin` | Default `auto` copies the current executable. `path` resolves a preinstalled `buildq` on the remote PATH. |
+| `cargo_target_dir` | Default `target`, a dedicated relative directory below the per-worktree base, outside synchronized inputs. |
+| `cargo_fetch` | Default true enables a preparatory Cargo fetch for Cargo jobs. False skips it. |
+
+**Repository trust.** A repository must never silently redirect a build,
+upload a sibling or add an SSH option. Enable a root `.buildq.toml` override
+only for canonical repository roots explicitly listed in `trusted_repos`
+in the user file. Identify the nearest enclosing `.git` directory or
+worktree file by walking parents, with cwd as the root outside Git. Ignore
+untrusted overlays, reject symlinked config files and require a private
+user-controlled trust file. Merge by profile name and then by field before
+defaults. Arrays replace rather than concatenate. Keep destinations, SSH,
+binary selection, trusted roots, extra sources and environment disclosure
+under user control. Permit repository overrides of sync exclusions, Cargo
+settings, job budgets and denied subcommands within those bounds.
+
+**Policy.** Inspect direct cargo basenames, toolchain overrides and
+shell-word sequences including `sh -c 'cargo check && cargo run'` using
+`shlex`. Denied subcommands or malformed inspected shell text return 2
+before transfer. Revalidate structured fields remotely. This is a mistake
+guard. Arbitrary programs, aliases and computed shell commands require
+the same trust as running code directly on the destination.
+
+### Shipping and mirror isolation
+
+For a profile, let `B` be the absolute remote home joined with `remote_base`.
+All clients targeting that account and base use queue `B/.queue`. Force
+`BUILDQ_REMOTE=1` and `BUILDQ_STATE=B/.queue` in the executor and descendants.
+An unusable remote queue fails closed with 75. A fallback would allow two
+jobs on the same host. Never occupy a local slot while offloading.
+
+1. For Git run `git rev-parse --show-toplevel`, canonicalize the root and
+   preserve the physical cwd relative to it. Require containment or exit 2.
+   In cwd mode the relative cwd is `.`. Include dirty, untracked and
+   ignored working files. Exclude `.git`, `target/`, `node_modules/`,
+   `__pycache__/`, private environment files and key material by default.
+   Tell users that other ignored files can travel. Require explicit excludes
+   for other secrets.
+2. Validate one portable source basename and reject reserved internal names.
+   Resolve extras below the root or its immediate parent, reject escapes,
+   symlink traversals, overlaps and missing explicit sources. Keep the
+   worktree and permitted siblings under a common transfer root. Validate
+   every base and target component, reject absolute paths, traversal and
+   collisions with queue, binaries, lock, staging and source directories.
+   Anchor filesystem operations to private directories with no-follow opens.
+3. Use a stable key consisting of the safe basename plus a deterministic
+   64-bit FNV-1a suffix over the profile name and canonical local root
+   separated by NUL. Check the full identity in a private metadata file
+   under the mirror lock and refuse collisions. Let `M = B/<key>`.
+   `M/.lock`, `M/target`, `M/current/<root-name>` and `M/incoming/<nonce>`
+   have separate lifetimes. Generate a fresh 128-bit transfer nonce.
+4. Run SSH and rsync with argument arrays, no local shell. Use a fixed
+   remote launcher with validated, POSIX-quoted path components. SSH joins
+   remote arguments through a shell, so never splice arbitrary command or
+   environment text into it. Use batch mode, no PTY, strict host verification,
+   connect timeout 8 s, server alive interval 15 s and count 4. Quote each
+   SSH word for rsync's `-e`. Run transport helpers in their own sessions.
+5. In `auto` mode probe OS and architecture, then use checksum rsync to
+   transfer the binary to a private temporary name under `B/.bin`. Validate
+   executable compatibility and protocol version, publish atomically and
+   pin the executable used for this submission across sync and run. Keep
+   a stable `B/.bin/buildq` for status. In `path` mode probe the installed
+   executable without copying. A native binary cannot be assumed portable
+   across OS, CPU or dynamic loader versions. On incompatibility return
+   69 with the PATH-mode remedy. Avoid replacing a running image in place.
+6. Use [rsync](https://download.samba.org/pub/rsync/rsync.1) with archive,
+   relative paths, safe symlinks, no devices/special files, explicit excludes
+   and a terminating `--`. Run from the source parent using `./`-prefixed
+   sources. A fixed `--rsync-path` invokes the same binary's internal
+   `--remote-run receive` mode. It takes an exclusive flock on `M/.lock`
+   before running the receiver, reports contention and holds it through
+   child exit. Limit the receiver to a new private `M/incoming/<nonce>`.
+   Use `--copy-dest` against the previous tree when available for incremental
+   transfer. Never hard-link mutable inputs or use unscoped `--delete`.
+   Only successful transfers get a completion marker outside their tree.
+   Stop on failure with 75. Report the source, destination and elapsed time.
+7. Send a separate run request referencing that exact completed generation.
+   At the remote queue head take **the same** `M/.lock` with cancellable
+   retries. Verify identity and consume the nonce once. Rename the previous
+   `current` aside and the completed generation to `current` on the same
+   filesystem. Recover an interrupted swap under the lock before proceeding,
+   using a persisted intent naming both directories. Delete only obsolete
+   buildq-owned generations. Retain the lock through preparation, cancellation,
+   child reaping and logging. Never hold the short queue guard while waiting
+   for this lock.
+
+A transfer cannot mutate files under a running job. Even two completed
+uploads queued in the opposite order cannot swap their inputs. There is
+temporary storage overhead for pending trees. Clean up abandoned partial
+transfers on error and report unclaimed complete trees against quota.
+Do not evict another queued request's generation. A source edited during
+rsync still requires a resubmission for a consistent source revision.
+
+### Internal run protocol and disconnects
+
+The remote side is the same binary. `--remote-run` is an internal,
+version-checked entrypoint. Probe, receive and run have distinct parsers.
+Reject malformed requests before queueing. A run starts one non-PTY SSH
+process with a **private stdin pipe**. The submitter owns its only write
+end. All copies are CLOEXEC.
+
+- Send one four-byte big-endian length followed by a bounded UTF-8 JSON
+  request (maximum 16 MiB) with version, validated base/key/nonce, relative
+  cwd, argv, allowlisted environment and effective resource/Cargo settings.
+  Unix byte strings use byte arrays. Reject NUL, bad lengths, unknown versions,
+  invalid paths or keys and empty commands. Never send the whole environment.
+  Keep the pipe open after the frame. The remote ticket records the intended
+  mirror cwd even before promotion.
+- Reserve SSH stdin for control in run mode. Watch EOF, HUP and read errors
+  in the same poll loop while queued, acquiring locks, waiting for memory,
+  preparing and executing. Transfer the read end to the detached supervisor
+  at handoff. Give the actual remote command and prepare helpers null stdin.
+  A dropped submitter also closes this pipe. Treat EOF as TERM, cancel
+  waiting work or terminate the current process group, release the mirror
+  and persist a single end record. No nested queue or SSH reader thread.
+- Multiplex remote stdout, stderr, diagnostics and one final exit byte on
+  SSH stdout as frames (kind byte, big-endian u32 length, payload up to
+  64 KiB). Keep SSH's own stderr separate. Drain both child streams while
+  watching signals. Bound buffers and use pollable backpressure so a stalled
+  reader cannot prevent cancellation. Drop broken output sinks and keep
+  reaping/logging. The remote wrapper exits 0 after sending the final
+  frame. Thus a genuine command exit 255 survives [SSH's error convention](https://man.openbsd.org/ssh.1#EXIT_STATUS).
+  Reject truncated, duplicate or invalid results. An unconfirmed result,
+  signal loss or SSH failure returns 75 with an uncertain-outcome warning.
+  Never replay automatically.
+- Local INT, TERM or HUP closes the SSH writer first. Allow up to 10 s for
+  remote cleanup before killing and reaping the local SSH group. Return
+  128 plus the local signal even when the remote sees TERM. During upload,
+  cancel and reap the rsync/SSH group instead. EOF propagation after a
+  network partition depends on transport failure detection. Never claim
+  immediate remote termination on a lost connection.
+
+### Remote preparation at the head
+
+1. After promotion enter `M/current/<root-name>/<relative-cwd>` and set
+   `CARGO_TARGET_DIR` under M. Use the remote account's Cargo bin directory
+   ahead of PATH. Apply profile jobs, nice and forwarded variables. Respect
+   a checked-in `rust-toolchain.toml` or `rust-toolchain`. Without a pin,
+   prefer the submitter's detected release via `RUSTUP_TOOLCHAIN` when
+   rustup is available. Default `CARGO_TERM_COLOR=always` only for a
+   terminal with no explicit value.
+2. Apply the remote disk floor to the effective target, and to the mirror
+   filesystem if different. Measure allocated bytes across B including
+   all targets and pending transfers with portable
+   [`du -skx`](https://man7.org/linux/man-pages/man1/du.1.html) under
+   `LC_ALL=C`, multiplying the first field by 1024. Refuse **above** the
+   limit or on failed required measurements with 75. Report observed
+   usage, budget and cleanup options. Recheck after fetch. This is an
+   admission check, not a hard filesystem quota.
+3. On Linux parse exactly [`MemAvailable:` in `/proc/meminfo`](https://docs.kernel.org/filesystems/proc.html#meminfo).
+   Require a nonnegative integer in kB and multiply by 1024 with overflow
+   checks. This estimates memory usable without swapping and can overstate
+   a container's allowance. On macOS use `host_statistics64(HOST_VM_INFO64)`
+   and runtime page size to estimate free plus inactive pages. Label it
+   an estimate and avoid double-counting [speculative pages](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h).
+   Missing or malformed required data yields 75. Below the floor, retain
+   the head, wait interruptibly, sample every 15 s and report initially
+   and every 300 s. Equality admits. Recheck disk after this wait.
+4. For Cargo jobs verify `cargo` and `rustc --version` in the mirror.
+   Missing toolchains and confirmed unavailable required dependencies give
+   69. If enabled, run [`cargo fetch -q`](https://doc.rust-lang.org/cargo/commands/cargo-fetch.html)
+   with null stdin. Respect explicit offline/frozen constraints. Warn on
+   fetch failure when a cached build could still work. For offline jobs,
+   confirm dependency availability with matching manifest, feature and
+   target settings via [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html)
+   in offline mode. Only classify confirmed missing dependencies as 69.
+   Preserve actual compiler and test exits. Non-Cargo jobs need no Rust
+   installation. Machine-specific package lists, synthetic pkg-config
+   stubs and forced linker overrides are outside the generic executor.
+5. Use the same process-group cancellation for preparatory subprocesses.
+   Print the effective cwd, toolchain if relevant, nice, jobs and measured
+   budgets to stderr. Spawn through the common supervisor. All remote
+   tickets and completion records live in the remote lane.
+
+### Remote observation
+
+A plain status probes each configured profile in name order after releasing
+all local guards. Run only the already installed binary with remote state
+and marker set, using `status --local --json` for its main queue. No install,
+sync, mkdir or writable probe. With [OpenSSH configuration](https://man.openbsd.org/ssh_config.5)
+use `-F none`, batch mode, strict host checking, `UpdateHostKeys=no`,
+`ControlPath=none`, no forwarding or local commands, null stdin and one
+3-second connect timeout. Enforce an 8-second overall probe deadline,
+killing and reaping overdue clients. Limit captured bytes and concurrent
+probes. Distinguish unavailable, never installed, unreadable and timeout
+in text and JSON. Never substitute a local queue or let warnings corrupt
+JSON. Local `wait`, `cancel` and `logs` never probe hosts.
