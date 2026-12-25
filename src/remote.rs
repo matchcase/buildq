@@ -276,31 +276,99 @@ fn bootstrap(p: &Profile, nonce: &str, ev: &mut Events) -> Result<String> {
     }
     Ok(bin)
 }
-fn matches_filter(s: &str, is_dir: bool, p: &Profile) -> Result<bool> {
-    let c = fs::cstr(s.as_ref())?;
-    for pat in p.filters() {
-        if pat.ends_with('/') && !is_dir {
+#[derive(Clone, Copy, PartialEq)]
+enum FilterUse {
+    Ancestor,
+    Source,
+    Estimate,
+}
+
+// With --relative the transfer root is the source parent. A leading slash
+// anchors there. Otherwise rsync compares the final N path components.
+fn matches_filter(rel: &Path, is_dir: bool, p: &Profile, usage: FilterUse) -> Result<bool> {
+    let path = rel.as_os_str().as_bytes();
+    for pattern in p.filters() {
+        if pattern.ends_with('/') && !is_dir {
             continue;
         }
-        let pat = fs::cstr(OsStr::new(pat.trim_matches('/')))?;
-        // Both arguments are terminated C strings without embedded NULs.
-        if unsafe { libc::fnmatch(pat.as_ptr(), c.as_ptr(), 0) } == 0 {
-            return Ok(true);
+        let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+        let anchored = pattern.starts_with('/');
+        if anchored && usage == FilterUse::Ancestor {
+            continue;
+        }
+        let rule = pattern.strip_prefix('/').unwrap_or(pattern);
+        let recursive = rule.contains("**");
+        let glob = rule.contains(['*', '?', '[']);
+        // fnmatch is not rsync wildmatch. Never subtract complex syntax
+        // or locale-sensitive glob comparisons from a capacity reservation.
+        if usage == FilterUse::Estimate
+            && (recursive
+                || rule.contains(['[', '\\'])
+                || glob && (!rule.is_ascii() || !path.is_ascii()))
+        {
+            continue;
+        }
+        let mut candidate = path;
+        if !anchored && !recursive {
+            let slashes = rule.bytes().filter(|&c| c == b'/').count();
+            if let Some((i, _)) = path
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, c)| **c == b'/')
+                .nth(slashes)
+            {
+                candidate = &path[i + 1..];
+            }
+        }
+        loop {
+            let matched = if !glob {
+                rule.as_bytes() == candidate
+            } else {
+                let pat = fs::cstr(rule.as_ref())?;
+                let c = fs::cstr(OsStr::from_bytes(candidate))?;
+                let flags = if recursive { 0 } else { libc::FNM_PATHNAME };
+                // Both inputs are NUL-terminated and borrowed for this call.
+                unsafe { libc::fnmatch(pat.as_ptr(), c.as_ptr(), flags) == 0 }
+            };
+            if matched {
+                return Ok(true);
+            }
+            if anchored || !recursive {
+                break;
+            }
+            let Some(pos) = candidate.iter().position(|b| *b == b'/') else {
+                break;
+            };
+            candidate = &candidate[pos + 1..];
         }
     }
     Ok(false)
 }
-fn estimate(path: &Path, p: &Profile, ev: &mut Events) -> Result<u64> {
-    ev.check()?;
+
+fn entry_bytes(m: &std::fs::Metadata) -> u64 {
+    // Account for the directory entry, metadata, allocation rounding and
+    // source blocks. Sparse files can expand in transit.
+    let rounded = m.len().div_ceil(4096).saturating_mul(4096);
+    8192u64.saturating_add(rounded.max(m.blocks().saturating_mul(512)))
+}
+fn estimate(
+    parent: &Path,
+    rel: &Path,
+    p: &Profile,
+    visit: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<u64> {
+    let path = parent.join(rel);
     let m = path.symlink_metadata()?;
-    let mut size = 8192 + m.len().saturating_add(4095) / 4096 * 4096;
+    if matches_filter(rel, m.is_dir(), p, FilterUse::Estimate)? {
+        return Ok(0);
+    }
+    visit(rel)?;
+    let mut size = entry_bytes(&m);
     if m.is_dir() {
         for child in path.read_dir()? {
-            let c = child?;
-            if matches_filter(&c.file_name().to_string_lossy(), c.file_type()?.is_dir(), p)? {
-                continue;
-            }
-            size = size.saturating_add(estimate(&c.path(), p, ev)?)
+            let name = child?.file_name();
+            size = size.saturating_add(estimate(parent, &rel.join(name), p, visit)?);
         }
     }
     Ok(size)
@@ -312,7 +380,7 @@ fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, 
     // A protected ancestor cannot become an implicit include by changing
     // the start of the transfer, even for cwd sync and explicit siblings.
     for part in parent.iter().skip(1) {
-        if matches_filter(&part.to_string_lossy(), true, p)? {
+        if matches_filter(Path::new(part), true, p, FilterUse::Ancestor)? {
             return Err(usage("source beneath an excluded directory"));
         }
     }
@@ -343,18 +411,16 @@ fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, 
         for c in rel {
             walk.push(c);
             let s = c.to_str().ok_or_else(|| usage("invalid source name"))?;
-            if !source_name(s)
-                || matches_filter(s, walk.is_dir(), p)?
-                || matches_filter(
-                    &walk.strip_prefix(parent).unwrap().to_string_lossy(),
-                    walk.is_dir(),
-                    p,
-                )?
-            {
+            let relative = walk.strip_prefix(parent).unwrap();
+            if !source_name(s) || matches_filter(relative, walk.is_dir(), p, FilterUse::Source)? {
                 return Err(usage("protected or invalid source path"));
             }
+            // --relative also creates implied parents of nested extras.
+            if relative != rel {
+                size = size.saturating_add(entry_bytes(&walk.symlink_metadata()?))
+            }
         }
-        size = size.saturating_add(estimate(&actual, p, ev)?);
+        size = size.saturating_add(estimate(parent, rel, p, &mut |_| ev.check())?);
         sources.push(actual)
     }
     Ok((
@@ -397,6 +463,14 @@ pub fn submit(s: &Settings, name: &str, a: Vec<OsString>, ev: &mut Events) -> Re
         .cwd
         .strip_prefix(&root)
         .map_err(|_| usage("cwd outside Git root"))?;
+    let cwd = rel
+        .iter()
+        .map(|v| {
+            v.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| usage("non-UTF-8 worktree cwd component"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (src, estimate) = sources(&root, &p, ev)?;
     let root_str = root
         .to_str()
@@ -408,10 +482,7 @@ pub fn submit(s: &Settings, name: &str, a: Vec<OsString>, ev: &mut Events) -> Re
         root: root_str.into(),
         key: key(name, root_str),
         nonce: nonce.clone(),
-        cwd: rel
-            .iter()
-            .map(|v| v.to_string_lossy().into_owned())
-            .collect(),
+        cwd,
         policy: p.clone(),
         estimate,
     };
@@ -530,5 +601,106 @@ pub fn entry(args: &[OsString], ev: &mut Events) -> Result<u8> {
             execute::run(req, ev)
         }
         _ => Err(usage("invalid internal operation")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeSet, fs, process::Command};
+
+    fn received(root: &Path, dir: &Path, set: &mut BTreeSet<PathBuf>) -> u64 {
+        let mut bytes = 0;
+        for e in dir.read_dir().unwrap() {
+            let path = e.unwrap().path();
+            set.insert(path.strip_prefix(root).unwrap().into());
+            let m = path.symlink_metadata().unwrap();
+            bytes += m.len().max(m.blocks() * 512);
+            if m.is_dir() {
+                bytes += received(root, &path, set)
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn estimate_covers_real_relative_rsync() {
+        let root = env::temp_dir().join(format!("estimate-{}", crate::fs::random().unwrap()));
+        fs::create_dir(&root).unwrap();
+        for path in [
+            "remote/big",
+            "src/remote/other",
+            "work/remote/big",
+            "work/src/remote/big",
+            "work/nested/src/remote/keep",
+            "work/nested/remote/big",
+            "work/nested/a.ext",
+            "work/file/remote",
+            "work/normal",
+            "work/.git/hidden",
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![b'a'; 262145]).unwrap();
+        }
+        for (i, rule) in [
+            "/remote/",
+            "src/remote/",
+            "remote/",
+            "*.ext",
+            "/work/src/remote/",
+            "/work/remote",
+            "/src/remote/",
+            "src/*/",
+            "**/remote/",
+            "[ab].ext",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let profile = Profile {
+                sync_excludes: vec![rule.to_string()],
+                ..Profile::default()
+            };
+            let dest = root.join(format!("dst-{i}"));
+            fs::create_dir(&dest).unwrap();
+            let mut estimated = BTreeSet::new();
+            let mut bytes = 0;
+            for src in ["work", "remote", "src"] {
+                bytes += estimate(&root, Path::new(src), &profile, &mut |path| {
+                    estimated.insert(path.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let result = Command::new("rsync")
+                .current_dir(&root)
+                .args([
+                    "--archive",
+                    "--relative",
+                    "--checksum",
+                    "--safe-links",
+                    "--no-devices",
+                    "--no-specials",
+                ])
+                .args(profile.filters().map(|v| format!("--filter=- {v}")))
+                .args(["--", "./work", "./remote", "./src"])
+                .arg(&dest)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            let mut actual = BTreeSet::new();
+            let transferred = received(&dest, &dest, &mut actual);
+            assert!(bytes >= transferred, "{rule}: {bytes} < {transferred}");
+            assert!(
+                actual.is_subset(&estimated),
+                "{rule}: missing {:?}",
+                actual.difference(&estimated)
+            );
+            if !rule.contains("**") && !rule.contains('[') {
+                assert_eq!(actual, estimated, "{rule}")
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

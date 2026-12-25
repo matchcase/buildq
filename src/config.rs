@@ -188,7 +188,13 @@ fn legal_env(k: &str) -> bool {
 }
 fn pattern(s: &str) -> bool {
     let token = s.split([' ', '_', ',', '\t']).next().unwrap_or("");
-    !s.is_empty()
+    // Short merge rules may attach their modifiers directly to the dot
+    // (without the optional comma), before a space or underscore.
+    let dot_merge = token
+        .strip_prefix('.')
+        .is_some_and(|mods| mods.bytes().all(|b| b"-+Cenwsrp/x".contains(&b)));
+    !dot_merge
+        && !s.is_empty()
         && s.trim() == s
         && !s.chars().any(char::is_control)
         && !s.contains('!')
@@ -437,6 +443,13 @@ mod tests {
             ".",
             ". file",
             ".,e foo",
+            ".e rules",
+            ".n_rules",
+            ".C",
+            ".- rules",
+            ".+_rules",
+            ".enw rules",
+            ".p,s rules",
             "._foo",
             "dir-merge x",
             "merge x",
@@ -445,6 +458,9 @@ mod tests {
             "clear",
         ] {
             assert!(!pattern(bad), "{bad}")
+        }
+        for good in [".env", ".cache/", ".settings file", "*.o"] {
+            assert!(pattern(good))
         }
         let mut p = Profile {
             host: "user@buildbox.example.com".into(),

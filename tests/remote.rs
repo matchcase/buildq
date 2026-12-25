@@ -87,6 +87,8 @@ fn preflight_policy() {
         "cargo_target_dir='/tmp'",
         "sync_excludes=['!']",
         "sync_excludes=['. rules']",
+        "sync_excludes=['.e rules']",
+        "sync_excludes=['.n_rules']",
         "sync_excludes=['merge rules']",
     ] {
         f.write("config", &format!("{BASE}{line}\n"));
@@ -604,4 +606,17 @@ esac
             .next()
             .is_none()
     });
+}
+
+#[test]
+fn invalid_relative_cwd_never_contacts_host() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let f = fixture();
+    let child = f.path("work").join(OsStr::from_bytes(b"raw-\xff"));
+    fs::create_dir(&child).unwrap();
+    f.write("config", &BASE.replace("'cwd'", "'git-worktree'"));
+    f.script("bin/git", "#!/bin/sh\ncd ..; pwd\n");
+    let out = expect(remote(&f).current_dir(child).arg("true"), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("non-UTF-8"));
+    assert!(!f.path("home/calls").exists());
 }
