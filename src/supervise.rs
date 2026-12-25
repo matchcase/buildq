@@ -338,7 +338,7 @@ pub fn spawn_at(
     let e = Exec::new(a, env)?;
     let (mut r, w) = pipe()?;
     let err = w.as_raw_fd();
-    // Receivers and remote jobs must have a durable process identity before
+    // Receivers, helpers and remote jobs need a durable identity before
     // they can write. A dead parent closes the gate without releasing them.
     let gate = publish.as_ref().map(|_| pipe()).transpose()?;
     let gate_fds = gate.as_ref().map(|(r, w)| (r.as_raw_fd(), w.as_raw_fd()));
@@ -551,7 +551,16 @@ pub fn submit(s: &Settings, lane: &str, a: Vec<OsString>, ev: &mut Events) -> Re
     handoff(q, t, ev, None)
 }
 use crate::remote::{self, Claim, stream};
-use std::{io::Write, os::unix::fs::MetadataExt};
+use std::io::Write;
+
+// Use the same native st_dev representation on both sides of exec. Darwin's
+// dev_t is signed, unlike the widened value exposed by MetadataExt.
+fn fd_stat(fd: RawFd) -> io::Result<libc::stat> {
+    let mut m = std::mem::MaybeUninit::zeroed();
+    // fstat borrows fd and initializes the record on success.
+    cv(unsafe { libc::fstat(fd, m.as_mut_ptr()) })?;
+    Ok(unsafe { m.assume_init() })
+}
 pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim>) -> Result<u8> {
     let mut start = || -> Result<i32> {
         t.wait(&q, ev)?;
@@ -583,8 +592,8 @@ pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim
             }
             // Bind even the anonymous pipe to the sender's descriptor set.
             for file in [&c.lease, &r] {
-                let m = file.metadata()?;
-                args.push(format!("{}:{}", m.dev(), m.ino()).into());
+                let m = fd_stat(file.as_raw_fd())?;
+                args.push(format!("{}:{}", m.st_dev, m.st_ino).into());
             }
             stream::before_handoff()?;
             let pid = spawn(ev, &args, &env::vars_os().collect(), [-1; 3], &pass)?;
@@ -648,13 +657,12 @@ impl Inherited {
                 seen.push(fd);
                 // fstat and F_GET* inspect existing descriptors without opening
                 // paths. CLOEXEC descriptors cannot have survived our exec.
-                let mut m: libc::stat = unsafe { std::mem::zeroed() };
+                let m = fd_stat(fd).map_err(|_| invalid())?;
                 let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                 if flags < 0
                     || flags & libc::O_ACCMODE != access
                     || flags & libc::O_APPEND != 0
                     || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0
-                    || unsafe { libc::fstat(fd, &mut m) } != 0
                     || m.st_mode & libc::S_IFMT != kind
                     || (kind != libc::S_IFIFO && m.st_uid != fs::uid())
                     || (kind == libc::S_IFREG && m.st_nlink != 1)
@@ -765,4 +773,40 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
     let code = result.unwrap_or_else(Error::report);
     t.finish(&q, ev, code, outcome);
     Ok(code)
+}
+
+#[test]
+fn gated_setup_reports_first_errno() {
+    // Keep the process-wide signal dispositions isolated from other tests.
+    const CHILD: &str = "BUILDQ_TEST_GATED_ERRNO";
+    if env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "supervise::gated_setup_reports_first_errno"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    let mut ev = Events::new().unwrap();
+    let missing = env::temp_dir().join(fs::random().unwrap());
+    let mut published = false;
+    // chdir must fail with ENOENT before the invalid dup2 would yield EBADF.
+    let e = spawn_at(
+        &mut ev,
+        &["/bin/true".into()],
+        &Env::new(),
+        [i32::MAX, -1, -1],
+        &[],
+        Some(&missing),
+        Some(|_| {
+            published = true;
+            Ok(())
+        }),
+    )
+    .unwrap_err();
+    assert!(published);
+    assert_eq!(e.0, 127);
+    assert!(e.1.contains(&io::Error::from_raw_os_error(libc::ENOENT).to_string()));
 }

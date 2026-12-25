@@ -366,8 +366,9 @@ fn precedence_and_fixed_deadline() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     signal(job.id(), libc::SIGTERM);
     signal(job.id(), libc::SIGINT);
-    // Stay below the first deadline while sending additional batches.
-    while start.elapsed().as_secs_f64() < 4.95 {
+    // Keep sending through the original deadline, only while this child
+    // is unreaped. A continuous relay must not starve group escalation.
+    while start.elapsed().as_secs_f64() < 6. && job.try_wait().unwrap().is_none() {
         for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
             signal(job.id(), sig)
         }
@@ -507,9 +508,13 @@ with (q/name).open('x+b') as ticket:
     t=ticket.fileno()
     ro=os.open(q/name,os.O_RDONLY)
     r,w=os.pipe()
+    lease=os.open(q/"lease",os.O_CREAT|os.O_RDONLY,0o600)
+    def identity(fd):
+        m=os.fstat(fd)
+        return f"{m.st_dev}:{m.st_ino}"
     def run(f,folder,extra=(),expected=2,filename=name):
         args=[sys.argv[1],"--supervise",str(f),str(folder),filename,str(q),"main","0",*map(str,extra)]
-        p=subprocess.run(args,pass_fds=(t,d,r,w,ro),start_new_session=True,timeout=3,stderr=subprocess.PIPE)
+        p=subprocess.run(args,pass_fds=(t,d,r,w,ro,lease),start_new_session=True,timeout=3,stderr=subprocess.PIPE)
         assert p.returncode==expected,(args,p)
     for a,b in [(3,4),(t,t),(d,t),(ro,d),(t,r),(r,d),(t,1000000)]:
         if a==t and b==d: continue
@@ -517,6 +522,10 @@ with (q/name).open('x+b') as ticket:
     run(t,d,filename="00000000000000000001-other.job")
     for extra in [(ro,r),(ro,r,"0:0","0:0"),(ro,w,"0:0","0:0"),(ro,t,"0:0","0:0"),(ro,1000000,"0:0","0:0")]:
         run(t,d,extra)
+    run(t,d,(lease,r,identity(t),identity(r)))
+    run(t,d,(lease,r,identity(lease),identity(t)))
+    run(t,d,(lease,w,identity(lease),identity(w)))
+    run(t,d,(lease,lease,identity(lease),identity(lease)))
     for argv in ([],[""]):
         ticket.seek(0)
         ticket.truncate()
