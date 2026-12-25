@@ -45,7 +45,8 @@ if op.endswith("--remote-run run") and os.getenv("STALL_FRAMES"):
             sys.exit(42)
 if op.endswith("--remote-run run") and os.getenv("CHECK_FLAGS"):
     import fcntl, subprocess
-    def flags(): return [fcntl.fcntl(i, fcntl.F_GETFL) for i in range(3)]
+    mask = os.O_NONBLOCK | os.O_APPEND | getattr(os, "O_ACCMODE", 3)
+    def flags(): return [fcntl.fcntl(i, fcntl.F_GETFL) & mask for i in range(3)]
     before=flags()
     p=subprocess.Popen(["sh","-c",op],env=env)
     for _ in range(1000):
@@ -154,7 +155,7 @@ fn preflight_policy() {
 fn transport_exclusions_overlay_and_status() {
     let f = fixture();
     let config = format!(
-        "{BASE}ssh_args=[\"-i\", \"a b'c\\\"d\\\\e\", \"-p\", \"22\"]\nsync_excludes=['private*']\nextra_paths=['../sibling']\nforward_env=['EXPLICIT']\n"
+        "{BASE}ssh_args=[\"-i\", \"a b'c\\\"d\\\\e\", \"-p\", \"22\"]\nsync_excludes=['secret-file*']\nextra_paths=['../sibling']\nforward_env=['EXPLICIT']\n"
     );
     f.write("config", &config);
     f.write("work/.buildq.toml", "THIS IS NOT TOML");
@@ -172,7 +173,7 @@ fn transport_exclusions_overlay_and_status() {
             "id_ed25519",
             "a.key",
             "a.pem",
-            "private-file",
+            "secret-file",
             "extra",
             "allowed",
         ] {
@@ -709,7 +710,9 @@ fn streaming_preserves_inherited_status_flags_while_running() {
     let f = fixture();
     let (_r1, out) = UnixStream::pair().unwrap();
     let (_r2, err) = UnixStream::pair().unwrap();
-    let flags = || [&out, &err].map(|s| unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) });
+    let mask = libc::O_NONBLOCK | libc::O_APPEND | libc::O_ACCMODE;
+    let flags =
+        || [&out, &err].map(|s| unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) } & mask);
     let before = flags();
     let mut c = remote(&f).env("CHECK_FLAGS","1")
         .args(["sh","-c",r#"touch "$HOME/running"; while [ ! -e "$HOME/go" ]; do sleep .05; done; echo out; echo err >&2"#])

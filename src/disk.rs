@@ -129,7 +129,14 @@ mod mach {
                 &mut count,
             )
         };
-        if result != 0 || count != libc::HOST_VM_INFO64_COUNT {
+        // Older or non-MTE kernels write a shorter prefix of vm_statistics64
+        // than newer libc headers declare; require at least free_count and
+        // inactive_count, leaving any unwritten tail zeroed.
+        let needed_bytes = (std::mem::offset_of!(libc::vm_statistics64, free_count)
+            .max(std::mem::offset_of!(libc::vm_statistics64, inactive_count)))
+            + size_of::<libc::natural_t>();
+        let written_bytes = (count as usize).saturating_mul(size_of::<libc::integer_t>());
+        if result != 0 || count > libc::HOST_VM_INFO64_COUNT || written_bytes < needed_bytes {
             return None;
         }
         let vm = unsafe { vm.assume_init() };
@@ -160,7 +167,7 @@ mod mach {
         };
         let before = refs();
         for _ in 0..32 {
-            let _ = available();
+            assert!(available().is_some());
         }
         assert_eq!(refs(), before);
     }
