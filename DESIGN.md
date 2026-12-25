@@ -91,7 +91,7 @@ license = "MIT OR Apache-2.0"
 getrandom = "=0.4.4"
 libc = "=0.2.191"
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 shlex = "=2.0.1"
 signal-hook = { version = "=0.3.18", default-features = false, features = ["iterator"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
@@ -100,7 +100,8 @@ toml = { version = "=1.2.3", default-features = false, features = ["std", "parse
 Use `std` for files, locks, time and Unix streams. Use
 `libc` for the remaining OS calls, `signal-hook` for pollable signal delivery
 and `getrandom::fill` for collision-resistant filenames. Serde provides typed
-records and profiles. TOML needs parsing only. Use `shlex` for shell-word
+records and profiles. JSON arbitrary precision preserves all 20-digit ticket
+sequences in status and history, including values above u64::MAX. TOML needs parsing only. Use `shlex` for shell-word
 inspection and POSIX remote shell quoting. Keep local argv opaque and
 encode rsync's transport argument with its own grammar.
 Use the standard test harness and subprocess fixtures, with no dev dependencies.
@@ -1139,15 +1140,17 @@ release requirements.
 
 ### Startup benchmark
 
-On 2026-12-25 the Python reference gave the following wall times on the
-Linux x86-64 development host. These are observations from one warm run.
-No Rust CLI performance claim has been measured.
+On 2026-12-25 the Linux x86-64 development host produced the following
+warm wall times in milliseconds (median / nearest-rank p95). Each case
+pools 300 samples across three interleaved runs. See the
+[benchmark report](benchmarks/README.md) for details and raw timings.
 
-| Invocation | Median | p95 |
+| Invocation | Rust release | Python reference |
 | --- | ---: | ---: |
-| `buildq --help` | 44.75 ms | 86.00 ms |
-| `buildq status --local` | 48.78 ms | 85.69 ms |
-| `buildq -- true` | 52.81 ms | 94.38 ms |
+| `buildq --version` | 1.318 / 1.893 | unsupported |
+| `buildq --help` | 0.725 / 1.548 | 40.672 / 49.168 |
+| `buildq status --local` | 1.687 / 2.106 | 42.237 / 55.140 |
+| `buildq -- true` | 4.045 / 5.070 | 50.126 / 64.158 |
 
 Reproduce with a single harness under `buildq --fast --`, monotonic time
 around spawn through wait, null stdio, an isolated initialized empty queue

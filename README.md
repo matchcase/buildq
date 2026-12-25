@@ -12,10 +12,10 @@ One Rust binary for Linux and macOS. Each caller waits in the foreground and rec
 
 ## Quickstart
 
-Build with Rust 1.89 or later. From this checkout, try the release binary without replacing an existing installation.
+Build with Rust 1.89 or later. The release command remaps home and checkout paths in compiler output. Try the binary without replacing an existing installation.
 
 ```sh
-cargo build --release --locked
+RUSTFLAGS="--remap-path-prefix=$HOME=home --remap-path-prefix=$PWD=." cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 buildq --version
 buildq -- sh -c 'echo "running in $PWD"'
@@ -43,7 +43,8 @@ Use `--` before a reserved word or a program beginning with a dash. Everything a
 ### What happens under load
 
 - Each lane admits its oldest live ticket. Locks survive submitter loss through a detached supervisor. A nested invocation carrying the exact running ticket bypasses its own queue.
-- Jobs run at nice 10 or lower scheduling priority. INT, TERM and HUP reach the command group. After five seconds the supervisor sends KILL to remaining members. Processes that change groups or sessions can escape. Use Rust cancellation when sharing tickets with the Python CLI.
+- Jobs run at nice 10 or lower scheduling priority. INT, TERM and HUP reach the command group. After five seconds the supervisor sends KILL to remaining members. Processes that change groups or sessions can escape.
+- Use Rust `cancel` for Rust tickets. The Python reference omits `pid_start`, so Rust refuses to cancel those legacy tickets without verified process start times. Interrupt a legacy job in its original terminal. Python `cancel` can signal a reused PID.
 - The main and named lanes require 10 decimal GB free by default. Fast requires 2 GB. Below 40 GB the wrapper warns. Set `BUILDQ_MIN_FREE_GB`, `BUILDQ_FAST_MIN_FREE_GB` and `BUILDQ_WARN_FREE_GB` to tune these. A nonpositive local floor disables the check. A relative `CARGO_TARGET_DIR` is anchored at the original cwd and checked at its nearest existing ancestor.
 
 Commands keep their exit byte. Wrapper failures use 1 for queue or I/O errors, 2 for usage or policy, 69 for unavailable remote tools, 75 for resource or transport failures, 126 for denied access, 127 for a missing executable and `128 + signal` for cancellation. Check the outcome in `logs` to distinguish a refusal from a command failure.
