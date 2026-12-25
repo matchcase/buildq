@@ -1,6 +1,9 @@
 //! Per-base capacity accounting and generation state machine.
 use super::*;
-use std::fs::TryLockError;
+use std::{
+    fs::{Permissions, TryLockError},
+    os::unix::fs::PermissionsExt,
+};
 use supervise::{alive, process_start};
 pub fn home() -> Result<PathBuf> {
     let home = config::var("HOME")
@@ -166,6 +169,7 @@ impl Store {
         let mirror = base.dir(key, create)?;
         mirror.secure(0o077)?;
         let gens = mirror.dir("generations", create)?;
+        gens.secure(0o077)?;
         let dev = base.0.metadata()?.dev();
         if mirror.0.metadata()?.dev() != dev || gens.0.metadata()?.dev() != dev {
             return Err(temp("managed storage must occupy one filesystem"));
@@ -350,16 +354,68 @@ impl Store {
             }
         }
     }
+    // Only an interrupted publisher can leave an unpublished directory while
+    // both locks are held. It may contain our lease, owner and one atomic
+    // write, never a payload. Refuse foreign, busy or ambiguous entries.
+    fn unfinished(&self, name: &str, nonce: &str, d: &Dir) -> Result<()> {
+        let mut lease = None;
+        for file in d.names()? {
+            let Some(file) = file.to_str() else {
+                return Ok(());
+            };
+            let Ok(f) = d.read(file) else { return Ok(()) };
+            match file {
+                "lease" if take(&f)? => lease = Some(f),
+                "owner.json" => {
+                    let Ok(o) = Owner::read(d, &self.key, nonce) else {
+                        return Ok(());
+                    };
+                    if o.phase != Phase::Reserved
+                        || !o.groups_gone()
+                        || self.identity(&o.plan, false).is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                _ if file
+                    .strip_prefix('.')
+                    .and_then(|s| s.strip_suffix(".tmp"))
+                    .is_some_and(hex) => {}
+                _ => return Ok(()),
+            }
+        }
+        if fs::same(&self.gens.dir(name, false)?.0.metadata()?, &d.0.metadata()?) {
+            clear(d, true)?;
+            self.gens.remove(name, true)?;
+        }
+        drop(lease);
+        Ok(())
+    }
     pub fn sweep(&self) -> Result<()> {
         for name in self.gens.names()? {
             let Some(n) = name.to_str() else { continue };
-            let nonce = n.strip_prefix(".trash-").unwrap_or(n);
+            let pending = n.strip_prefix(".reserve-");
+            let trash = n.strip_prefix(".trash-");
+            let nonce = pending.or(trash).unwrap_or(n);
             if !hex(nonce) {
                 continue;
             }
             let Ok(d) = self.gens.dir(n, false) else {
                 continue;
             };
+            if d.secure(0o077).is_err() || d.0.metadata()?.dev() != self.gens.0.metadata()?.dev() {
+                continue;
+            }
+            if pending.is_some() {
+                self.unfinished(n, nonce, &d)?;
+                continue;
+            }
+            // Cleanup removes owner.json and then lease last. Nothing else
+            // may be removed from a trash directory missing its owner.
+            if trash.is_some() && d.names()?.iter().all(|v| v == "lease") {
+                self.unfinished(n, nonce, &d)?;
+                continue;
+            }
             let Ok(l) = d.read("lease") else { continue };
             if !take(&l)? {
                 continue;
@@ -382,24 +438,42 @@ impl Store {
             if !fs::same(&self.gens.dir(n, false)?.0.metadata()?, &d.0.metadata()?) {
                 return Err(temp("generation changed before cleanup"));
             }
-            self.gens.rename(n, &dest)?;
+            self.gens.rename_exclusive(n, &dest)?;
             dest
         };
-        clear(d, true)?;
-        self.gens.remove(trash, true)?;
         // A pinned bootstrap name is private to this nonce. The shared
         // status hard link may already refer to a later upload.
         if let Ok(bin) = self.base.dir(".bin", false) {
             let nonce = n.strip_prefix(".trash-").unwrap_or(n);
-            let _ = bin.remove(format!("pin-{nonce}"), false);
+            for prefix in ["pin-", ".tmp-", "link-"] {
+                if let Err(e) = bin.remove(format!("{prefix}{nonce}"), false)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+            }
         }
+        clear(d, true)?;
+        self.gens.remove(trash, true)?;
+        self.gens.sync()?;
         Ok(())
     }
 }
 fn clear(d: &Dir, top: bool) -> Result<()> {
+    // rsync preserves read-only modes. Change only the pinned, owned
+    // directory after the caller's same-device check, never a path or link.
+    let m = d.0.metadata()?;
+    fs::owned(&m)?;
+    if m.mode() & 0o700 != 0o700 {
+        d.0.set_permissions(Permissions::from_mode(0o700))?;
+    }
     let mut names = d.names()?;
     if top {
-        names.sort_by_key(|x| matches!(x.to_str(), Some("lease" | "owner.json")))
+        names.sort_by_key(|x| match x.to_str() {
+            Some("lease") => 2,
+            Some("owner.json") => 1,
+            _ => 0,
+        })
     }
     for n in names {
         match d.dir(&n, false) {
@@ -453,32 +527,45 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
         }
     };
     ev.check()?;
-    s.gens.mkdir(&p.nonce)?;
-    let g = s.generation(&p.nonce)?;
-    let _lease = g.new_file("lease")?;
-    let m = g.0.metadata()?;
-    let tokens = Tokens {
-        receipt: fs::random()?,
-        claim: fs::random()?,
-    };
-    let mut o = Owner {
-        uid: fs::uid(),
-        dev: m.dev(),
-        ino: m.ino(),
-        bytes: p.estimate,
-        plan: p,
-        phase: Phase::Reserved,
-        time: 0.,
-        holder: Process::this(),
-        receiver: None,
-        job: None,
-        helpers: vec![],
-        ticket: None,
-        receipt: Some(tokens.receipt.clone()),
-        claim: Some(tokens.claim.clone()),
-    };
-    o.save(&g, Phase::Reserved)?;
-    Ok(tokens)
+    let nonce = p.nonce.clone();
+    let stage = format!(".reserve-{nonce}");
+    s.gens.mkdir(&stage)?;
+    let g = s.gens.dir(&stage, false)?;
+    let publish = (|| {
+        let lease = g.new_file("lease")?;
+        lease.sync_all()?;
+        let m = g.0.metadata()?;
+        let tokens = Tokens {
+            receipt: fs::random()?,
+            claim: fs::random()?,
+        };
+        let mut o = Owner {
+            uid: fs::uid(),
+            dev: m.dev(),
+            ino: m.ino(),
+            bytes: p.estimate,
+            plan: p,
+            phase: Phase::Reserved,
+            time: 0.,
+            holder: Process::this(),
+            receiver: None,
+            job: None,
+            helpers: vec![],
+            ticket: None,
+            receipt: Some(tokens.receipt.clone()),
+            claim: Some(tokens.claim.clone()),
+        };
+        o.save(&g, Phase::Reserved)?;
+        ev.check()?;
+        s.gens.rename_exclusive(&stage, &nonce)?;
+        Ok(tokens)
+    })();
+    if publish.is_err() {
+        // A post-rename sync failure may already have published a complete
+        // reservation. Never remove the final name on this path.
+        let _ = s.unfinished(&stage, &nonce, &g);
+    }
+    publish
 }
 fn receiver_args(a: &[&str]) -> bool {
     let ["--server", flags, options @ .., ".", "partial"] = a else {

@@ -726,3 +726,88 @@ fn stalled_output_does_not_trap_the_relay() {
     until(|| child.try_wait().unwrap().is_some());
     assert_eq!(child.wait().unwrap().code(), Some(75));
 }
+
+#[test]
+fn reservation_collision_never_replaces_an_existing_directory() {
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    let f = fixture();
+    expect(remote(&f).env("BAD_FRAME", "1").arg("true"), 75);
+    let parent = mirrors(&f).join("generations");
+    let g = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+    let owner: serde_json::Value =
+        serde_json::from_slice(&fs::read(g.join("owner.json")).unwrap()).unwrap();
+    let mut plan = owner["plan"].clone();
+    let nonce = "a".repeat(32);
+    plan["nonce"] = nonce.clone().into();
+    // Disable the accounting scan to exercise the actual exclusive rename.
+    plan["policy"]["max_base_gb"] = 0.into();
+    let existing = parent.join(&nonce);
+    fs::create_dir(&existing).unwrap();
+    let ino = existing.metadata().unwrap().ino();
+    let data = serde_json::to_vec(&plan).unwrap();
+    let mut c = f
+        .cmd()
+        .args(["--remote-run", "reserve"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    input.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+    input.write_all(&data).unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("File exists"),
+        "{out:?}"
+    );
+    assert_eq!(existing.metadata().unwrap().ino(), ino);
+    assert!(existing.read_dir().unwrap().next().is_none());
+    assert!(!parent.join(format!(".reserve-{nonce}")).exists());
+}
+#[test]
+fn sweep_tolerates_interrupted_publication_and_read_only_trees() {
+    use std::os::unix::fs::DirBuilderExt;
+    let f = fixture();
+    expect(remote(&f).arg("true"), 0);
+    let parent = mirrors(&f).join("generations");
+    let pending = parent.join(format!(".reserve-{}", "a".repeat(32)));
+    let ambiguous = parent.join(format!(".reserve-{}", "b".repeat(32)));
+    let trash = parent.join(format!(".trash-{}", "c".repeat(32)));
+    for d in [&pending, &ambiguous, &trash] {
+        fs::DirBuilder::new().mode(0o700).create(d).unwrap();
+        fs::write(d.join("lease"), "").unwrap();
+    }
+    fs::write(pending.join(format!(".{}.tmp", "1".repeat(32))), "partial").unwrap();
+    fs::write(ambiguous.join("private"), "untouched").unwrap();
+    fs::create_dir_all(f.path("work/dir/sub")).unwrap();
+    f.write("work/dir/sub/file", "data");
+    f.chmod("work/dir/sub", 0o555);
+    f.chmod("work/dir", 0o555);
+    let out = remote(&f).args(["cat", "dir/sub/file"]).output().unwrap();
+    f.chmod("work/dir", 0o755);
+    f.chmod("work/dir/sub", 0o755);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"data");
+    assert!(!pending.exists() && !trash.exists());
+    assert_eq!(fs::read(ambiguous.join("private")).unwrap(), b"untouched");
+    assert_eq!(parent.read_dir().unwrap().count(), 1);
+}
+#[test]
+fn interrupted_phases_require_unambiguous_receiver_state() {
+    let f = fixture();
+    for phase in ["prereceiver", "verified", "receiving"] {
+        expect(remote(&f).env("BAD_FRAME", "1").arg("true"), 75);
+        let parent = mirrors(&f).join("generations");
+        let g = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+        let file = g.join("owner.json");
+        let mut owner: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        owner["phase"] = phase.into();
+        owner["time"] = 0.into();
+        assert_eq!(owner["receiver"], serde_json::Value::Null);
+        fs::write(&file, serde_json::to_vec(&owner).unwrap()).unwrap();
+        expect(remote(&f).arg("true"), 0);
+        assert_eq!(g.exists(), phase == "receiving", "{phase}");
+    }
+}

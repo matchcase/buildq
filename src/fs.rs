@@ -175,13 +175,32 @@ impl Dir {
         cv(unsafe { libc::renameat(self.as_raw_fd(), a.as_ptr(), self.as_raw_fd(), b.as_ptr()) })?;
         Ok(())
     }
+    pub fn rename_exclusive(&self, a: &str, b: &str) -> io::Result<()> {
+        let (a, b) = (child(a.as_ref())?, child(b.as_ref())?);
+        let fd = self.as_raw_fd();
+        // Publish a fully initialized directory in one operation, never
+        // replacing even an empty directory at the final name.
+        #[cfg(target_os = "linux")]
+        let result =
+            unsafe { libc::renameat2(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let result =
+            unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_EXCL) };
+        cv(result)?;
+        self.sync()
+    }
     pub fn atomic(&self, n: &str, data: &[u8]) -> io::Result<()> {
         let tmp = format!(".{}.tmp", random()?);
         let mut f = self.new_file(&tmp)?;
-        f.write_all(data)?;
-        f.flush()?;
-        f.sync_all()?;
-        self.rename(&tmp, n)?;
+        let publish = (|| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            self.rename(&tmp, n)
+        })();
+        if publish.is_err() {
+            let _ = self.remove(&tmp, false);
+        }
+        publish?;
         self.sync()
     }
     pub fn sync(&self) -> io::Result<()> {
