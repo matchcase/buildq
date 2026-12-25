@@ -204,9 +204,13 @@ impl<'a> Task<'a> {
         }
     }
     pub fn run(self, ev: &mut Events) -> Result<Output> {
-        self.start(ev, |_| Ok(()))
+        self.start(ev, None)
     }
-    pub fn start(self, ev: &mut Events, publish: impl FnOnce(i32) -> Result<()>) -> Result<Output> {
+    pub fn start(
+        self,
+        ev: &mut Events,
+        mut tracking: Option<(&mut storage::Owner, &Dir)>,
+    ) -> Result<Output> {
         let kind = self.kind;
         let remote = kind == Kind::Run;
         let stream = kind == Kind::Job;
@@ -248,7 +252,9 @@ impl<'a> Task<'a> {
             stdio,
             &[],
             self.cwd,
-            stream.then_some(publish),
+            tracking
+                .as_mut()
+                .map(|(owner, dir)| move |pid| owner.publish_child(dir, kind, pid)),
         )?;
         drop((input, stdout, stderr));
         let mut output = Output {
@@ -362,6 +368,9 @@ impl<'a> Task<'a> {
             service(ev, ms, false);
         })?;
         let end = Instant::now() + TAIL;
+        if let Some((owner, dir)) = tracking {
+            owner.reaped(dir, pid)?;
+        }
         while !service(ev, 10, true) {
             if Instant::now() >= end {
                 ev.truncated = true;

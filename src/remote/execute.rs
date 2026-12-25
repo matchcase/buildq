@@ -1,6 +1,6 @@
 use super::*;
 use queue::{LanePaths, Ticket};
-use storage::{Owner, Phase, Process, Store, enter, walk};
+use storage::{Owner, Phase, Store, enter, walk};
 pub struct Claim {
     pub req: Request,
     pub lease: File,
@@ -56,6 +56,9 @@ impl Claim {
         let n = &self.req.plan.nonce;
         let result = (|| -> Result<()> {
             self.owner.save(&self.gen_dir, Phase::Terminal)?;
+            if !self.owner.groups_gone() {
+                return Err(temp("generation process group still active"));
+            }
             if self.mirror.is_none() {
                 let l = self.store.mirror.lockfile(".lock")?;
                 if !storage::take(&l)? {
@@ -167,15 +170,17 @@ impl Claim {
             env.entry("CARGO_TERM_COLOR".into())
                 .or_insert("always".into());
         }
-        let check = |ev: &mut Events| self.store.check(policy, 0, false, ev);
-        check(ev)?;
+        let check = |owner: &mut Owner, ev: &mut Events| {
+            self.store.check(policy, 0, false, Some((owner, &g)), ev)
+        };
+        check(&mut self.owner, ev)?;
         disk::memory(policy.min_mem_gb, ev)?;
-        check(ev)?;
+        check(&mut self.owner, ev)?;
         let cargo = cargo_guard::inspect(&t.argv, &policy.deny_subcommands)?;
         if cargo.detected {
-            prepare_cargo(&cargo, pin, req, &mut env, ev)?;
+            prepare_cargo(&cargo, pin, req, &mut env, ev, &mut self.owner, &g)?;
         }
-        check(ev)?;
+        check(&mut self.owner, ev)?;
         warn(format!(
             "cwd {}  nice {nice}  jobs {}  disk floor {} GB  quota {} GB",
             t.cwd.display(),
@@ -192,18 +197,20 @@ fn prepare_cargo(
     req: &Request,
     env: &mut Env,
     ev: &mut Events,
+    owner: &mut Owner,
+    dir: &Dir,
 ) -> Result<()> {
     let missing = || Error(69, "remote Rust toolchain unavailable".into());
     if !pin
         && cargo.toolchain.is_none()
         && let Some(release) = &req.release
         && Task::new(&strings(&["rustup", "--version"]), env, Kind::Helper)
-            .run(ev)
+            .start(ev, Some((owner, dir)))
             .is_ok_and(|o| o.code == 0)
     {
         env.insert("RUSTUP_TOOLCHAIN".into(), release.into());
     }
-    let tool =
+    let mut tool =
         |bin: &str, args: &[&str], extra: &[OsString], ev: &mut Events| -> Result<stream::Output> {
             let mut a = vec![OsString::from(bin)];
             if let Some(t) = &cargo.toolchain {
@@ -212,7 +219,7 @@ fn prepare_cargo(
             a.extend(strings(args));
             a.extend_from_slice(extra);
             Task::new(&a, env, Kind::Helper)
-                .run(ev)
+                .start(ev, Some((owner, dir)))
                 .map_err(|e| if e.0 >= 128 { e } else { missing() })
         };
     for bin in ["rustc", "cargo"] {
@@ -288,10 +295,8 @@ pub fn supervise_job(q: LanePaths, mut t: Ticket, ev: &mut Events, mut claim: Cl
             let env = claim.prepare(&t, ev)?;
             ev.check()?;
             outcome = "finished";
-            let out = Task::new(&t.argv, &env, Kind::Job).start(ev, |pid| {
-                claim.owner.job = Some(Process::new(pid));
-                claim.owner.save(&claim.gen_dir, Phase::Running)
-            })?;
+            let out = Task::new(&t.argv, &env, Kind::Job)
+                .start(ev, Some((&mut claim.owner, &claim.gen_dir)))?;
             Ok(out.code)
         })();
         let code = result.unwrap_or_else(Error::report);

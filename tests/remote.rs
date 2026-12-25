@@ -620,3 +620,57 @@ fn invalid_relative_cwd_never_contacts_host() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("non-UTF-8"));
     assert!(!f.path("home/calls").exists());
 }
+
+#[test]
+fn recovery_retains_generation_after_supervisor_and_helper_leader_die() {
+    let f = fixture();
+    f.write("work/rust-toolchain", "stable");
+    f.script("bin/rustc", "#!/bin/sh\necho 'rustc 1.89.0'\n");
+    f.script(
+        "bin/cargo",
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+home=pathlib.Path.home()
+g=pathlib.Path.cwd().parents[1]
+owner=json.loads((g/"owner.json").read_bytes())
+assert owner["holder"]["pid"]==os.getppid()
+assert os.getpid()==os.getpgrp()
+assert any(p["pid"]==os.getpid() and p["start"] is not None for p in owner["helpers"])
+if sys.argv[1]=="--version":
+    print("cargo 1.89.0")
+    sys.exit()
+assert sys.argv[1]=="fetch"
+(home/"generation").write_text(str(g))
+if os.fork()==0:
+    for fd in (0,1,2): os.close(fd)
+    (home/"member").touch()
+    for _ in range(1500):
+        if (home/"release").exists(): break
+        time.sleep(.02)
+    os._exit(0)
+# Only kill our own supervisor, after verifying the owner and parent PID.
+supervisor=owner["holder"]["pid"]
+assert supervisor>1 and supervisor==os.getppid()
+os.kill(supervisor,signal.SIGKILL)
+"#,
+    );
+    expect(remote(&f).args(["cargo", "check"]), 75);
+    f.wait("home/member");
+    let g = std::path::PathBuf::from(fs::read_to_string(f.path("home/generation")).unwrap());
+    let owner: serde_json::Value =
+        serde_json::from_slice(&fs::read(g.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(owner["phase"], "running");
+    let leader = owner["helpers"][0]["pid"].as_i64().unwrap() as i32;
+    assert!(leader > 1);
+    until(|| unsafe { libc::kill(leader, 0) } != 0);
+    assert_eq!(unsafe { libc::kill(-leader, 0) }, 0);
+    expect(remote(&f).arg("true"), 0);
+    assert!(
+        g.join("input/work").exists(),
+        "live helper group lost its input"
+    );
+    f.write("home/release", "");
+    until(|| unsafe { libc::kill(-leader, 0) } != 0);
+    expect(remote(&f).arg("true"), 0);
+    assert!(!g.exists());
+}

@@ -33,7 +33,9 @@ pub fn enter(d: &Dir) -> Result<()> {
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Reserved,
+    PreReceiver,
     Receiving,
+    Verified,
     Ready,
     Claimed,
     Running,
@@ -76,6 +78,9 @@ pub struct Owner {
     pub holder: Process,
     pub receiver: Option<Process>,
     pub job: Option<Process>,
+    // A helper leader can exit while descendants remain in its PGID.
+    #[serde(default)]
+    helpers: Vec<Process>,
     pub ticket: Option<String>,
     receipt: Option<String>,
     pub claim: Option<String>,
@@ -101,6 +106,32 @@ impl Owner {
             return Err(temp("generation identity changed"));
         }
         Ok(o)
+    }
+    pub fn groups_gone(&self) -> bool {
+        self.receiver
+            .iter()
+            .chain(&self.job)
+            .chain(&self.helpers)
+            .all(|child| child.gone() && child.group_gone())
+    }
+    pub fn publish_child(&mut self, dir: &Dir, kind: Kind, pid: i32) -> Result<()> {
+        let child = Process::new(pid);
+        match kind {
+            Kind::Job => self.job = Some(child),
+            Kind::Helper => self.helpers.push(child),
+            _ => return Err(fail("unexpected generation child")),
+        }
+        self.save(dir, self.phase.clone())
+    }
+    // Called only after monitor has reaped this leader. Retain the durable
+    // identity on any uncertainty, including a still-live process group.
+    pub fn reaped(&mut self, dir: &Dir, pid: i32) -> Result<()> {
+        let clear = |p: &Process| p.pid == pid && p.gone() && p.group_gone();
+        if self.job.as_ref().is_some_and(clear) {
+            self.job = None
+        }
+        self.helpers.retain(|p| !clear(p));
+        self.save(dir, self.phase.clone())
     }
     pub fn expired(&self) -> bool {
         logs::now() - self.time >= 3600.
@@ -220,6 +251,7 @@ impl Store {
         p: &Profile,
         additional: u64,
         project: bool,
+        tracking: Option<(&mut Owner, &Dir)>,
         ev: &mut Events,
     ) -> Result<()> {
         if p.max_base_gb == 0. && p.min_free_gb == 0. {
@@ -260,7 +292,7 @@ impl Store {
                 self.path.clone().into_os_string(),
             ];
             let out = Task::new(&args, &env, Kind::Helper)
-                .run(ev)
+                .start(ev, tracking)
                 .map_err(|e| if e.0 >= 128 { e } else { temp(e.1) })?;
             let used = std::str::from_utf8(&out.out)
                 .ok()
@@ -292,18 +324,18 @@ impl Store {
         Ok(())
     }
     fn removable(&self, o: &Owner) -> bool {
+        if !o.groups_gone() {
+            return false;
+        }
         match o.phase {
             Phase::Reserved | Phase::Ready => o.expired(),
             Phase::Terminal => true,
             _ => {
-                if !o.holder.gone()
-                    || [&o.receiver, &o.job]
-                        .into_iter()
-                        .flatten()
-                        .any(|p| !p.gone() || !p.group_gone())
-                {
+                if !o.holder.gone() {
                     return false;
                 }
+                // Old receiving records without an identity are ambiguous.
+                // New transfers explicitly distinguish both sides of exec.
                 if o.phase == Phase::Receiving && o.receiver.is_none() {
                     return false;
                 }
@@ -400,7 +432,7 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
         let locks = s.locks(ev)?;
         s.identity(&p, true)?;
         s.sweep()?;
-        match s.check(&p.policy, p.estimate, true, ev) {
+        match s.check(&p.policy, p.estimate, true, None, ev) {
             Ok(()) => break locks,
             Err(e) if e.0 == 75 && retry => {
                 drop(locks);
@@ -440,6 +472,7 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
         holder: Process::this(),
         receiver: None,
         job: None,
+        helpers: vec![],
         ticket: None,
         receipt: Some(tokens.receipt.clone()),
         claim: Some(tokens.claim.clone()),
@@ -488,9 +521,10 @@ pub fn receive(
         return Err(temp("invalid or expired receipt"));
     }
     o.receipt = None;
-    o.save(&g, Phase::Receiving)?;
+    o.save(&g, Phase::PreReceiver)?;
+    let policy = o.plan.policy.clone();
     let result = (|| {
-        s.check(&o.plan.policy, 0, true, ev)?;
+        s.check(&policy, 0, true, Some((&mut o, &g)), ev)?;
         g.mkdir("partial")?;
         enter(&g)?;
         let mut args = vec![OsString::from("rsync")];
@@ -514,15 +548,21 @@ pub fn receive(
         if code != 0 {
             return Err(temp("rsync verification failed"));
         }
+        if !o.groups_gone() {
+            return Err(temp("upload process group still active"));
+        }
         o.bytes = 0;
         o.receiver = None;
-        o.save(&g, Phase::Receiving)?;
-        s.check(&o.plan.policy, 0, true, ev)?;
+        o.save(&g, Phase::Verified)?;
+        s.check(&policy, 0, true, Some((&mut o, &g)), ev)?;
+        if !o.groups_gone() {
+            return Err(temp("verification process group still active"));
+        }
         g.rename("partial", "input")?;
         o.save(&g, Phase::Ready)?;
         Ok(0)
     })();
-    if result.is_err() {
+    if result.is_err() && o.groups_gone() {
         let _ = s.discard(nonce, &g);
     }
     result
