@@ -336,6 +336,10 @@ pub fn spawn_at(
     let gate_fds = gate.as_ref().map(|(r, w)| (r.as_raw_fd(), w.as_raw_fd()));
     ev.check()?;
     mask(true)?;
+    if let Err(e) = ev.check() {
+        mask(false)?;
+        return Err(e);
+    }
     // After fork only async-signal-safe operations touch prepared memory.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -530,8 +534,14 @@ pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim
         t.wait(&q, ev)?;
         let f = t.file.as_raw_fd();
         let d = q.dir.as_raw_fd();
+        // On Linux the proc link stays bound to this image even if a new
+        // installation replaces the executable during a long queue wait.
+        #[cfg(target_os = "linux")]
+        let image = OsString::from("/proc/self/exe");
+        #[cfg(target_os = "macos")]
+        let image = env::current_exe()?.into_os_string();
         let mut args = vec![
-            env::current_exe()?.into_os_string(),
+            image,
             "--supervise".into(),
             f.to_string().into(),
             d.to_string().into(),

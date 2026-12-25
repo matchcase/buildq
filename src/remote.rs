@@ -85,6 +85,7 @@ impl Plan {
         self.policy.validate()?;
         if !crate::cli::name(&self.profile)
             || !Path::new(&self.root).is_absolute()
+            || !relative(&self.root[1..])
             || !source_name(self.name())
             || self.key != key(&self.profile, &self.root)
             || !hex(&self.nonce)
@@ -165,7 +166,18 @@ fn transport_env() -> Env {
 }
 fn probe(p: &Profile, cmd: &str, status: bool, ev: &mut Events) -> Result<Vec<u8>> {
     let o = Task::new(&ssh(p, cmd, status), &transport_env(), Kind::Probe).run(ev)?;
-    match o.code{0=>Ok(o.out),126|127|69=>Err(Error(69,"remote helper unavailable or incompatible. Install buildq and set remote_bin = \"path\"".into())),_=>Err(temp(format!("SSH unavailable: {}",String::from_utf8_lossy(&o.err))))}
+    match o.code {
+        0 => Ok(o.out),
+        126 | 127 | 69 => Err(Error(
+            69,
+            "remote helper unavailable or incompatible. Install buildq and set remote_bin = 'path'"
+                .into(),
+        )),
+        _ => Err(temp(format!(
+            "SSH unavailable: {}",
+            String::from_utf8_lossy(&o.err)
+        ))),
+    }
 }
 pub fn observe(s: &Settings, rows: &mut Vec<Value>, ev: &mut Events) -> Result<()> {
     let profiles = match config::profiles(s) {
@@ -191,7 +203,12 @@ pub fn observe(s: &Settings, rows: &mut Vec<Value>, ev: &mut Events) -> Result<(
             Ok(v["queues"][0].take())
         });
         ev.check()?;
-        let mut q=result.unwrap_or_else(|e|json!({"path":format!("{}/.queue",p.remote_base),"lane":"main","readable":false,"error":if e.0==69{"never installed"}else{&e.1},"jobs":null,"waiting":null,"running":null,"admission_error":null}));
+        let mut q = result.unwrap_or_else(|e| {
+            let reason = if e.0 == 69 { "never installed" } else { &e.1 };
+            json!({"path":format!("{}/.queue",p.remote_base),"lane":"main",
+                "readable":false,"error":reason,"jobs":null,"waiting":null,
+                "running":null,"admission_error":null})
+        });
         q["profile"] = json!(name);
         rows.push(q)
     }
@@ -292,6 +309,13 @@ fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, 
     let parent = root
         .parent()
         .ok_or_else(|| usage("cannot upload filesystem root"))?;
+    // A protected ancestor cannot become an implicit include by changing
+    // the start of the transfer, even for cwd sync and explicit siblings.
+    for part in parent.iter().skip(1) {
+        if matches_filter(&part.to_string_lossy(), true, p)? {
+            return Err(usage("source beneath an excluded directory"));
+        }
+    }
     let mut sources = vec![];
     let mut size = 65536u64;
     for path in std::iter::once(root.to_owned()).chain(p.extra_paths.iter().map(|s| root.join(s))) {

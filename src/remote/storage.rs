@@ -181,7 +181,7 @@ impl Store {
             ev.sleep(50)?
         }
     }
-    fn identity(&self, p: &Plan, create: bool) -> Result<()> {
+    pub fn identity(&self, p: &Plan, create: bool) -> Result<()> {
         let identity = serde_json::to_vec(&(&p.profile, &p.root))?;
         match self.mirror.read(".identity") {
             Ok(mut f) => {
@@ -222,6 +222,9 @@ impl Store {
         project: bool,
         ev: &mut Events,
     ) -> Result<()> {
+        if p.max_base_gb == 0. && p.min_free_gb == 0. {
+            return ev.check();
+        }
         let reserved = if project {
             self.reservations()
                 .map_err(|e| temp(format!("reservation accounting failed: {}", e.1)))?
@@ -232,6 +235,13 @@ impl Store {
         if p.min_free_gb > 0. {
             let free =
                 disk::free(&self.path).map_err(|e| temp(format!("capacity probe failed: {e}")))?;
+            if !project {
+                warn(format!(
+                    "remote free {:.2} GB, floor {} GB",
+                    free as f64 / GB,
+                    p.min_free_gb
+                ))
+            }
             if (free as f64) < p.min_free_gb * GB + reserved as f64 {
                 return Err(temp(format!(
                     "insufficient remote capacity: {:.2} GB free, {:.2} GB reserved, floor {} GB. Clean up storage.",
@@ -263,6 +273,13 @@ impl Store {
                 })
                 .filter(|_| out.code == 0)
                 .ok_or_else(|| temp("remote usage measurement failed"))?;
+            if !project {
+                warn(format!(
+                    "remote usage {:.2} GB of {} GB",
+                    used as f64 / GB,
+                    p.max_base_gb
+                ))
+            }
             if used.saturating_add(reserved) as f64 > p.max_base_gb * GB {
                 return Err(temp(format!(
                     "quota exceeded: {:.2} GB used, {:.2} GB reserved, budget {} GB. Remove unused files.",
@@ -338,6 +355,12 @@ impl Store {
         };
         clear(d, true)?;
         self.gens.remove(trash, true)?;
+        // A pinned bootstrap name is private to this nonce. The shared
+        // status hard link may already refer to a later upload.
+        if let Ok(bin) = self.base.dir(".bin", false) {
+            let nonce = n.strip_prefix(".trash-").unwrap_or(n);
+            let _ = bin.remove(format!("pin-{nonce}"), false);
+        }
         Ok(())
     }
 }

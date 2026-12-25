@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use std::{
     fs,
-    process::{Child, Stdio},
+    process::Child,
     time::{Duration, Instant},
 };
 struct Children(Vec<Child>);
@@ -39,7 +39,7 @@ fn round(count: usize) {
                     "worker",
                     &i.to_string(),
                 ])
-                .stderr(Stdio::null())
+                .stderr(fs::File::create(f.path(&format!("stderr-{i}"))).unwrap())
                 .spawn()
                 .unwrap(),
         );
@@ -54,7 +54,7 @@ fn round(count: usize) {
     }
     f.write("work/go", "");
     let start = Instant::now();
-    for c in &mut children.0 {
+    for (idx, c) in children.0.iter_mut().enumerate() {
         while c.try_wait().unwrap().is_none() {
             assert!(
                 start.elapsed().as_secs() < 35,
@@ -64,7 +64,14 @@ fn round(count: usize) {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(c.wait().unwrap().success());
+        let status = c.wait().unwrap();
+        assert!(
+            status.success(),
+            "worker {idx} {status} stderr {:?}, queue {}, history {}",
+            fs::read_to_string(f.path(&format!("stderr-{}", idx.saturating_sub(1)))),
+            f.status(),
+            f.json(&["logs", "--json"])
+        );
     }
     assert_eq!(fs::read_to_string(f.path("work/order")).unwrap(), expected);
 }
@@ -105,4 +112,34 @@ fn kill_waiting_submitter() {
     f.run(&["true"], 0);
     assert!(!f.path("queue").join(n).exists());
     assert!(!f.path("work/never").exists())
+}
+
+#[test]
+#[ignore = "1,000 handoffs with injected child notifications"]
+fn handoff_and_exit_races() {
+    let f = Fixture::new();
+    let mut seed = 0x3549_62db_u32;
+    eprintln!("notification race seed {seed:#x}");
+    let start = Instant::now();
+    for i in 0..1000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let rc = i % 100;
+        let mut child = f
+            .cmd()
+            .args(["--", "sh", "-c", &format!("exit {rc}")])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros((seed % 6000) as u64));
+        // The submitter must recheck its own waitable child in every race.
+        if child.try_wait().unwrap().is_none() {
+            signal(child.id(), libc::SIGCHLD)
+        }
+        assert_eq!(
+            child.wait().unwrap().code(),
+            Some(rc),
+            "iteration {i}, seed {seed}"
+        );
+        assert!(start.elapsed().as_secs() < 90, "stalled at {i}");
+    }
+    assert_eq!(f.json(&["logs", "--json"]).as_array().unwrap().len(), 1000)
 }

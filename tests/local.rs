@@ -369,3 +369,30 @@ fn precedence_and_fixed_deadline() {
     assert!(start.elapsed().as_secs_f64() < 5.9);
     assert_eq!(f.json(&["logs", "--json"])[0]["exit"], 130)
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queued_submitter_survives_executable_replacement() {
+    use std::process::Command;
+    let f = Fixture::new();
+    let path = f.path("bin/temporary");
+    fs::copy(BIN, &path).unwrap();
+    let mut head = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "touch ready; while ! test -f go; do sleep .02; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ready");
+    let mut cmd = Command::new(&path);
+    f.setup(&mut cmd);
+    let mut waiter = cmd.args(["--", "true"]).spawn().unwrap();
+    until(|| f.status()["waiting"] == 1);
+    fs::remove_file(&path).unwrap();
+    f.write("work/go", "");
+    assert!(head.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+}

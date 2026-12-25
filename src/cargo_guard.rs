@@ -79,6 +79,34 @@ fn canonical(s: &str) -> &str {
         _ => s,
     }
 }
+// shlex handles quoting and escapes but leaves adjacent control operators
+// attached to words. Separate unquoted operators before inspecting commands.
+fn shell_words(script: &str) -> Result<Vec<String>> {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for c in script.chars() {
+        if escaped {
+            escaped = false
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true
+        } else if quote == Some(c) {
+            quote = None
+        } else if quote.is_none() {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c)
+            } else if matches!(c, ';' | '|' | '&' | '(' | ')' | '\n') {
+                out.push_str(" ; ");
+                if c == '\n' {
+                    out.push(c)
+                }
+                continue;
+            }
+        }
+        out.push(c)
+    }
+    shlex::split(&out).ok_or_else(|| usage("malformed shell text"))
+}
 fn inspect_words(
     words: &[String],
     deny: &[String],
@@ -101,8 +129,7 @@ fn inspect_words(
                 }
                 if flag.contains('c') {
                     let script = flags.next().ok_or_else(|| usage("missing shell script"))?;
-                    let split =
-                        shlex::split(script).ok_or_else(|| usage("malformed shell text"))?;
+                    let split = shell_words(script)?;
                     inspect_words(&split, deny, policy, depth + 1)?;
                     break;
                 }
@@ -115,7 +142,7 @@ fn inspect_words(
         let mut args = words[i + 1..].iter().peekable();
         let mut sub = false;
         while let Some(a) = args.next() {
-            if a == "--" {
+            if a == "--" || (depth > 0 && a == ";") {
                 break;
             }
             if ["--target-dir", "--artifact-dir", "--config"]
@@ -165,6 +192,10 @@ fn inspect_words(
                 policy.metadata.extend(v);
                 continue;
             }
+            if !sub && matches!(a.as_str(), "--color" | "-C" | "-Z" | "--lockfile-path") {
+                args.next();
+                continue;
+            }
             if !sub && !a.starts_with('-') {
                 if deny.iter().any(|d| canonical(d) == canonical(a)) {
                     return Err(usage(format!("remote Cargo {a} denied by profile")));
@@ -178,6 +209,13 @@ fn inspect_words(
 pub fn inspect(a: &[OsString], deny: &[String]) -> Result<Cargo> {
     check(a)?;
     let mut policy = Cargo::default();
+    let executable = Path::new(&a[0]).file_name().and_then(|v| v.to_str());
+    if !matches!(
+        executable,
+        Some("cargo" | "sh" | "bash" | "dash" | "zsh" | "ksh" | "env")
+    ) {
+        return Ok(policy);
+    }
     let words: Vec<_> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
     inspect_words(&words, deny, &mut policy, 0)?;
     Ok(policy)

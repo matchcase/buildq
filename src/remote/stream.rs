@@ -353,7 +353,11 @@ impl<'a> Task<'a> {
             }
             false
         };
-        let mode = if remote { Mode::Transport } else { Mode::Group };
+        let mode = if remote || kind == Kind::Reserve {
+            Mode::Transport
+        } else {
+            Mode::Group
+        };
         let status = supervise::monitor(ev, pid, mode, |ev, ms| {
             service(ev, ms, false);
         })?;

@@ -95,6 +95,9 @@ fn preflight_policy() {
     f.write("config", &format!("{BASE}deny_subcommands=['run']\n"));
     for s in [
         "cargo check && cargo run",
+        "cargo check&&cargo --color never run;echo",
+        "cargo --color auto r",
+        "cargo check;cargo run",
         "cargo +stable r",
         "cargo test --config foo",
         "cargo build --target-dir=t",
@@ -357,4 +360,176 @@ printf '%s\n' "$PWD" "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR""#;
     }
     assert!(a[2].ends_with("out/artifacts/custom"));
     assert!(b[3].ends_with("/build"));
+}
+
+fn mirrors(f: &Fixture) -> std::path::PathBuf {
+    f.path("home/buildq-remote")
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|d| d.join("generations").is_dir())
+        .unwrap()
+}
+#[test]
+fn expired_upload_and_live_lease() {
+    let f = fixture();
+    expect(remote(&f).env("BAD_FRAME", "1").arg("true"), 75);
+    let parent = mirrors(&f).join("generations");
+    let g = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+    let mut owner: serde_json::Value =
+        serde_json::from_slice(&fs::read(g.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(owner["phase"], "ready");
+    owner["time"] = 0.into();
+    fs::write(g.join("owner.json"), serde_json::to_vec(&owner).unwrap()).unwrap();
+    f.write("home/kept", "");
+    symlink(f.path("home/kept"), g.join("input/link")).unwrap();
+    let lease = fs::File::open(g.join("lease")).unwrap();
+    lease.try_lock().unwrap();
+    expect(remote(&f).arg("true"), 0);
+    assert!(g.exists());
+    drop(lease);
+    expect(remote(&f).arg("true"), 0);
+    assert!(!g.exists());
+    assert!(f.path("home/kept").exists());
+}
+#[test]
+fn cwd_extra_ancestor_and_config_selection() {
+    let f = fixture();
+    for d in ["target", "node_modules", ".git", "__pycache__", ".ssh"] {
+        fs::create_dir_all(f.path(d).join("inner")).unwrap();
+        f.write("config", &format!("{BASE}extra_paths=['../{d}/inner']\n"));
+        expect(remote(&f).arg("true"), 2);
+    }
+    assert!(!f.path("home/calls").exists());
+    fs::create_dir_all(f.path("xdg/buildq")).unwrap();
+    f.write("xdg/buildq/config.toml", BASE);
+    expect(
+        remote(&f)
+            .env_remove("BUILDQ_CONFIG")
+            .env("XDG_CONFIG_HOME", f.path("xdg"))
+            .arg("true"),
+        0,
+    );
+    f.write("config", &format!("{BASE}remote_base='nested/box space'\n"));
+    expect(remote(&f).arg("true"), 0);
+    assert!(f.path("home/nested/box space/.queue/logs").exists());
+}
+#[test]
+fn interrupted_lock_wait_and_memory_wait() {
+    let f = fixture();
+    expect(remote(&f).arg("true"), 0);
+    let l = fs::File::open(mirrors(&f).join(".lock")).unwrap();
+    l.try_lock().unwrap();
+    let count = calls(&f).len();
+    let mut pending = remote(&f).arg("false").spawn().unwrap();
+    until(|| calls(&f).len() >= count + 2);
+    let start = Instant::now();
+    signal(pending.id(), libc::SIGINT);
+    until(|| pending.try_wait().unwrap().is_some());
+    assert_eq!(pending.wait().unwrap().code(), Some(130));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(l);
+    f.write(
+        "config",
+        &BASE.replace("min_mem_gb=0", "min_mem_gb=100000000"),
+    );
+    let mut pending = remote(&f).args(["touch", "never"]).spawn().unwrap();
+    until(|| f.json(&["status", "--json"])["queues"][1]["running"] == 1);
+    signal(pending.id(), libc::SIGINT);
+    until(|| pending.try_wait().unwrap().is_some());
+    assert_eq!(pending.wait().unwrap().code(), Some(130));
+    until(|| records(&f).len() == 2);
+    assert!(
+        records(&f)
+            .iter()
+            .any(|v| v["exit"] == 143 && v["outcome"] == "refused-prepare")
+    )
+}
+#[test]
+fn cargo_preparation_and_failed_measurements() {
+    let f = fixture();
+    f.write("work/rust-toolchain", "stable");
+    f.script("bin/rustc", "#!/bin/sh\necho 'rustc 1.89.0'\n");
+    f.script(
+        "bin/cargo",
+        r#"#!/bin/sh
+echo "$@" >> "$HOME/cargo-calls"
+case "$1" in
+--version) echo 'cargo 1.89.0';;
+fetch) exit 7;;
+metadata) echo 'failed to download a required package' >&2; exit 101;;
+*) exit 42;;
+esac
+"#,
+    );
+    let o = expect(remote(&f).args(["cargo", "test"]), 42);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("fetch failed"));
+    expect(
+        remote(&f).args([
+            "cargo",
+            "test",
+            "--offline",
+            "--target",
+            "target-name",
+            "-F",
+            "x",
+        ]),
+        69,
+    );
+    let calls = fs::read_to_string(f.path("home/cargo-calls")).unwrap();
+    assert_eq!(calls.matches("fetch").count(), 1);
+    assert!(
+        calls.contains("metadata --offline --format-version 1 --filter-platform target-name -F x")
+    );
+    f.script("bin/rustc", "#!/bin/sh\nexit 1\n");
+    expect(remote(&f).args(["cargo", "test"]), 69);
+    f.script("bin/du", "#!/bin/sh\necho malformed\n");
+    expect(remote(&f).arg("true"), 75);
+}
+#[test]
+fn rejects_internal_bad_frames_and_destinations() {
+    use std::io::Write;
+    let f = fixture();
+    for (bytes, code) in [
+        (vec![255; 4], 2),
+        (vec![0, 0, 0, 0], 2),
+        (vec![0, 0, 0, 1, 255], 2),
+        (vec![0, 0, 0, 3, b'{'], 75),
+    ] {
+        let mut c = f
+            .cmd()
+            .args(["--remote-run", "run"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(&bytes).unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(code))
+    }
+    for x in [
+        "--sender",
+        "--files-from=foo",
+        "--inplace",
+        "--copy-dest=elsewhere",
+    ] {
+        f.run(
+            &[
+                "--remote-run",
+                "receive",
+                "base",
+                "test-0000000000000000",
+                "00000000000000000000000000000000",
+                "00000000000000000000000000000000",
+                "--server",
+                "-logtprcRe.iLsfxCIvu",
+                "--safe-links",
+                x,
+                ".",
+                "partial",
+            ],
+            2,
+        );
+    }
+    assert!(!f.path("home/base").exists());
+    assert!(!f.path("queue").exists())
 }

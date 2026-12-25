@@ -99,7 +99,10 @@ impl LanePaths {
         })
     }
     fn guard(&self, ev: &mut Events) -> Result<QueueGuard<'_>> {
-        ev.lock(&self.lock)?;
+        if let Err(e) = ev.lock(&self.lock) {
+            let _ = self.lock.unlock();
+            return Err(e);
+        }
         Ok(QueueGuard(self))
     }
 }
@@ -133,7 +136,11 @@ fn number(n: &OsStr) -> Option<u128> {
     }
 }
 fn read(f: &File) -> io::Result<(Record, bool)> {
-    let mut data = vec![0; f.metadata()?.len().min(32 << 20) as usize];
+    let size = f.metadata()?.len();
+    if size > 32 << 20 {
+        return Err(io::Error::other("ticket exceeds 32 MiB"));
+    }
+    let mut data = vec![0; size as usize];
     f.read_exact_at(&mut data, 0)?;
     let i = data
         .iter()

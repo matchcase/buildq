@@ -91,6 +91,7 @@ impl Claim {
         let req = &self.req;
         let p = &req.plan;
         let policy = &p.policy;
+        self.store.identity(p, false)?;
         let g = self.store.generation(&p.nonce)?;
         self.owner = Owner::read(&g, &p.key, &p.nonce)?;
         if self.owner.phase != Phase::Claimed
@@ -262,8 +263,18 @@ pub fn run(req: Request, ev: &mut Events) -> Result<u8> {
             base: claim.store.path.join(".queue"),
             remote: true,
         };
-        let q = LanePaths::writable(&s, "main")?;
-        let t = queue::enqueue(&q, ev, claim.req.args(), s.cwd, true, |n| claim.bind(n))?;
+        let queued = (|| {
+            let q = LanePaths::writable(&s, "main")?;
+            let t = queue::enqueue(&q, ev, claim.req.args(), s.cwd, true, |n| claim.bind(n))?;
+            Ok((q, t))
+        })();
+        let (q, t) = match queued {
+            Ok(v) => v,
+            Err(e) => {
+                claim.cleanup();
+                return Err(e);
+            }
+        };
         supervise::handoff(q, t, ev, Some(claim))
     })();
     stream::finish(result.unwrap_or_else(Error::report))
