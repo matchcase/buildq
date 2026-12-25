@@ -368,9 +368,6 @@ impl<'a> Task<'a> {
             service(ev, ms, false);
         })?;
         let end = Instant::now() + TAIL;
-        if let Some((owner, dir)) = tracking {
-            owner.reaped(dir, pid)?;
-        }
         while !service(ev, 10, true) {
             if Instant::now() >= end {
                 ev.truncated = true;
@@ -379,6 +376,14 @@ impl<'a> Task<'a> {
             }
         }
 
+        if let Some((owner, dir)) = tracking
+            && let Err(e) = owner.reaped(dir, pid)
+        {
+            warn(format!(
+                "could not update generation metadata after reaping PID {pid} (exit {status}): {}",
+                e.1
+            ));
+        }
         if let Some(s) = ev.signal {
             return Err(Error(128 + s as u8, "cancelled".into()));
         }

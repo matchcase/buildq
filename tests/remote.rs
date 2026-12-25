@@ -890,3 +890,34 @@ fn abandonment_requires_the_unused_claim_and_a_free_lease() {
     assert_eq!(abandon(claim), Some(0));
     assert!(!g.exists());
 }
+
+#[test]
+fn failed_reap_metadata_preserves_output_status_and_history() {
+    for code in [0, 37] {
+        let f = fixture();
+        // Force the atomic rename to fail even when running as root. The
+        // detached writer emits the last bytes after the leader exits.
+        let script = r#"import os, pathlib, sys, time
+owner=pathlib.Path.cwd().parents[1]/"owner.json"
+owner.rename(owner.with_suffix(".prior"))
+owner.mkdir()
+if os.fork() == 0:
+    os.setsid()
+    time.sleep(.08)
+    os.write(1,b"tail\n")
+    os._exit(0)
+sys.exit(int(sys.argv[1]))
+"#;
+        let result = expect(
+            remote(&f).args(["python3", "-c", script, &code.to_string()]),
+            code,
+        );
+        assert_eq!(result.stdout, b"tail\n");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("could not update generation metadata after reaping"),
+            "{stderr}"
+        );
+        assert_eq!(records(&f)[0]["exit"], code);
+    }
+}

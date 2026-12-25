@@ -68,7 +68,7 @@ impl Process {
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Owner {
     pub plan: Plan,
@@ -130,11 +130,16 @@ impl Owner {
     // identity on any uncertainty, including a still-live process group.
     pub fn reaped(&mut self, dir: &Dir, pid: i32) -> Result<()> {
         let clear = |p: &Process| p.pid == pid && p.gone() && p.group_gone();
-        if self.job.as_ref().is_some_and(clear) {
-            self.job = None
+        // A failed publication must not let a later save silently forget
+        // a recorded group. Commit the in-memory change only after sync.
+        let mut updated = self.clone();
+        if updated.job.as_ref().is_some_and(clear) {
+            updated.job = None
         }
-        self.helpers.retain(|p| !clear(p));
-        self.save(dir, self.phase.clone())
+        updated.helpers.retain(|p| !clear(p));
+        updated.save(dir, self.phase.clone())?;
+        *self = updated;
+        Ok(())
     }
     pub fn expired(&self) -> bool {
         logs::now() - self.time >= 3600.
