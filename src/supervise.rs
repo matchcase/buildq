@@ -262,21 +262,28 @@ impl Exec {
         first.unwrap_or(last)
     }
 }
-fn disposition() {
+fn disposition() -> std::result::Result<(), i32> {
     // The signal mask stays blocked until exec of the supervisor.
     unsafe {
         for s in [SIGINT, SIGTERM, SIGHUP, SIGCHLD, libc::SIGPIPE] {
-            libc::signal(s, libc::SIG_DFL);
+            if libc::signal(s, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(*fs::errno());
+            }
         }
     }
+    Ok(())
 }
 pub fn direct(a: &[OsString]) -> Error {
     let exec = match Exec::new(a, &env::vars_os().collect()) {
         Ok(e) => e,
         Err(e) => return e.into(),
     };
-    disposition();
-    let _ = mask(false);
+    if let Err(e) = disposition() {
+        return io::Error::from_raw_os_error(e).into();
+    }
+    if let Err(e) = mask(false) {
+        return e.into();
+    }
     Error::from(io::Error::from_raw_os_error(exec.execute())).context(a[0].to_string_lossy())
 }
 pub fn pipe() -> io::Result<(File, File)> {
@@ -344,23 +351,30 @@ pub fn spawn_at(
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         unsafe {
-            disposition();
-            let mut ok = libc::setsid() != -1;
-            if let Some(p) = &cwd
-                && ok
-            {
-                ok = libc::chdir(p.as_ptr()) == 0
-            }
-            for (dest, &src) in stdio.iter().enumerate() {
-                if ok && src >= 0 {
-                    ok = libc::dup2(src, dest as i32) >= 0
+            // Snapshot the first failing syscall immediately. Gate reads,
+            // closes and signal restoration may all overwrite errno.
+            let setup = (|| -> std::result::Result<(), i32> {
+                disposition()?;
+                if libc::setsid() == -1 {
+                    return Err(*fs::errno());
                 }
-            }
-            for &fd in handoff {
-                if ok {
-                    ok = libc::fcntl(fd, libc::F_SETFD, 0) == 0
+                if let Some(p) = &cwd
+                    && libc::chdir(p.as_ptr()) != 0
+                {
+                    return Err(*fs::errno());
                 }
-            }
+                for (dest, &src) in stdio.iter().enumerate() {
+                    if src >= 0 && libc::dup2(src, dest as i32) < 0 {
+                        return Err(*fs::errno());
+                    }
+                }
+                for &fd in handoff {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(*fs::errno());
+                    }
+                }
+                Ok(())
+            })();
             if let Some((reader, writer)) = gate_fds {
                 libc::close(writer);
                 let mut token = 0u8;
@@ -375,10 +389,14 @@ pub fn spawn_at(
                 }
                 libc::close(reader);
             }
-            if ok && handoff.is_empty() {
-                ok = mask(false).is_ok()
-            }
-            let errno = if ok { e.execute() } else { *fs::errno() };
+            let errno = match setup {
+                Err(code) => code,
+                Ok(()) if handoff.is_empty() => match mask(false) {
+                    Ok(()) => e.execute(),
+                    Err(e) => e.raw_os_error().unwrap_or(libc::EIO),
+                },
+                Ok(()) => e.execute(),
+            };
             let bytes = errno.to_ne_bytes();
             while libc::write(err, bytes.as_ptr().cast(), 4) < 0 && *fs::errno() == libc::EINTR {}
             libc::_exit(1)
@@ -483,20 +501,24 @@ pub fn monitor(
         }
         let exited = done(pid)?;
         ev.pump(0, &mut []);
-        if ev.pending.iter().any(|&s| s) {
-            continue;
-        }
-        if exited && (deadline.is_none() || !matches!(mode, Mode::Group)) {
+        // A steady stream of notifications must neither starve the
+        // transport nor defer escalation. Never reset this deadline.
+        let now = Instant::now();
+        if deadline.is_some_and(|end| now >= end) {
+            send(-pid, libc::SIGKILL);
             break;
         }
-        let ms = if let Some(until) = deadline {
-            if Instant::now() >= until {
-                send(-pid, libc::SIGKILL);
-                break;
-            }
-            (until - Instant::now()).as_millis().min(250) as i32
+        let pending = ev.pending.iter().any(|&s| s);
+        if exited
+            && (!pending || matches!(mode, Mode::Relay))
+            && (deadline.is_none() || !matches!(mode, Mode::Group))
+        {
+            break;
+        }
+        let ms = if pending {
+            0
         } else {
-            250
+            deadline.map_or(250, |end| (end - now).as_millis().min(250) as i32)
         };
         service(ev, ms);
     }
@@ -528,7 +550,7 @@ pub fn submit(s: &Settings, lane: &str, a: Vec<OsString>, ev: &mut Events) -> Re
     handoff(q, t, ev, None)
 }
 use crate::remote::{self, Claim, stream};
-use std::io::Write;
+use std::{io::Write, os::unix::fs::MetadataExt};
 pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim>) -> Result<u8> {
     let mut start = || -> Result<i32> {
         t.wait(&q, ev)?;
@@ -558,6 +580,11 @@ pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim
                 pass.push(fd);
                 args.push(fd.to_string().into())
             }
+            // Bind even the anonymous pipe to the sender's descriptor set.
+            for file in [&c.lease, &r] {
+                let m = file.metadata()?;
+                args.push(format!("{}:{}", m.dev(), m.ino()).into());
+            }
             stream::before_handoff()?;
             let pid = spawn(ev, &args, &env::vars_os().collect(), [-1; 3], &pass)?;
             drop(r);
@@ -585,43 +612,122 @@ pub fn handoff(q: LanePaths, t: Ticket, ev: &mut Events, mut claim: Option<Claim
     ev.marker = None;
     monitor(ev, pid, Mode::Relay, idle)
 }
-pub fn supervisor(a: &[OsString], ev: &mut Events) -> Result<u8> {
-    if !matches!(a.len(), 6 | 8) {
-        return Err(usage("private supervisor entry"));
+struct Inherited {
+    ticket: File,
+    lane: Dir,
+    remote: Option<(File, File)>,
+}
+
+// This is the first operation in the exec'd image. No descriptor may be
+// allocated between parsing these untrusted numbers and taking ownership.
+impl Inherited {
+    fn adopt(a: &[OsString]) -> Result<Self> {
+        let invalid = || usage("invalid supervisor handoff");
+        if !matches!(a.len(), 6 | 10)
+            || unsafe { libc::getsid(0) != libc::getpid() }
+            || !crate::cli::name(a[4].to_str().unwrap_or_default())
+            || a[2].to_str().is_none()
+            || a[2].as_bytes().contains(&b'/')
+            || queue::number(&a[2]).is_none()
+            || !std::path::Path::new(&a[3]).is_absolute()
+        {
+            return Err(invalid());
+        }
+        let mut seen = Vec::with_capacity(4);
+        let mut check =
+            |i: usize, kind: libc::mode_t, access: i32| -> Result<(RawFd, libc::stat)> {
+                let fd = a[i]
+                    .to_str()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|&n| n > 2)
+                    .ok_or_else(invalid)?;
+                if seen.contains(&fd) {
+                    return Err(invalid());
+                }
+                seen.push(fd);
+                // fstat and F_GET* inspect existing descriptors without opening
+                // paths. CLOEXEC descriptors cannot have survived our exec.
+                let mut m: libc::stat = unsafe { std::mem::zeroed() };
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags < 0
+                    || flags & libc::O_ACCMODE != access
+                    || flags & libc::O_APPEND != 0
+                    || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0
+                    || unsafe { libc::fstat(fd, &mut m) } != 0
+                    || m.st_mode & libc::S_IFMT != kind
+                    || (kind != libc::S_IFIFO && m.st_uid != fs::uid())
+                    || (kind == libc::S_IFREG && m.st_nlink != 1)
+                {
+                    return Err(invalid());
+                }
+                #[cfg(target_os = "linux")]
+                if flags & libc::O_PATH != 0 {
+                    return Err(invalid());
+                }
+                Ok((fd, m))
+            };
+        let (f, ticket) = check(0, libc::S_IFREG, libc::O_RDWR)?;
+        let (d, lane) = check(1, libc::S_IFDIR, libc::O_RDONLY)?;
+        for (parent, name, m) in [(libc::AT_FDCWD, &a[3], lane), (d, &a[2], ticket)] {
+            let path = fs::cstr(name)?;
+            // fstatat does not allocate a descriptor. Recheck the ticket
+            // under the queue guard at promotion as well.
+            let mut entry: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(parent, path.as_ptr(), &mut entry, libc::AT_SYMLINK_NOFOLLOW)
+            } != 0
+                || (entry.st_dev, entry.st_ino) != (m.st_dev, m.st_ino)
+            {
+                return Err(invalid());
+            }
+        }
+        let extra = if a.len() == 10 {
+            let (l, lease) = check(6, libc::S_IFREG, libc::O_RDONLY)?;
+            let (r, pipe) = check(7, libc::S_IFIFO, libc::O_RDONLY)?;
+            if (lease.st_dev, lease.st_ino) == (ticket.st_dev, ticket.st_ino) {
+                return Err(invalid());
+            }
+            for (arg, m) in [(&a[8], lease), (&a[9], pipe)] {
+                if arg.to_str() != Some(&format!("{}:{}", m.st_dev, m.st_ino)) {
+                    return Err(invalid());
+                }
+            }
+            Some((l, r))
+        } else {
+            None
+        };
+        for fd in seen {
+            cloexec(fd)?
+        }
+        // SAFETY: single-threaded startup, all FDs inherited, live, distinct,
+        // above stderr and unowned. Each is adopted exactly once.
+        Ok(unsafe {
+            Self {
+                ticket: File::from_raw_fd(f),
+                lane: Dir(File::from_raw_fd(d)),
+                remote: extra.map(|(l, r)| (File::from_raw_fd(l), File::from_raw_fd(r))),
+            }
+        })
     }
-    let fd = |i: usize| {
-        a[i].to_string_lossy()
-            .parse::<i32>()
-            .ok()
-            .filter(|&n| n > 2)
-            .ok_or_else(|| usage("invalid handoff descriptor"))
-    };
-    let (f, d) = (fd(0)?, fd(1)?);
-    if f == d || unsafe { libc::getsid(0) != libc::getpid() } {
-        return Err(usage("invalid supervisor session"));
-    }
-    cloexec(f)?;
-    cloexec(d)?;
-    // These distinct, inherited FDs are now owned by the detached image.
-    let (file, dir) = unsafe { (File::from_raw_fd(f), Dir(File::from_raw_fd(d))) };
-    fs::owned(&file.metadata()?)?;
-    fs::owned(&dir.0.metadata()?)?;
-    let lane = a[4].to_string_lossy();
-    let q = LanePaths::inherited(a[3].clone().into(), lane.into_owned(), dir)?;
+}
+pub fn supervisor(a: &[OsString]) -> Result<u8> {
+    let Inherited {
+        ticket: file,
+        lane: dir,
+        remote,
+    } = Inherited::adopt(a)?;
+    let ev = &mut Events::new()?;
+    let q = LanePaths::inherited(
+        a[3].clone().into(),
+        a[4].to_string_lossy().into_owned(),
+        dir,
+    )?;
     let mut t = Ticket::recover(
         file,
         a[2].to_string_lossy().into_owned(),
         a[5].to_string_lossy().parse().unwrap_or_default(),
     )?;
-    if a.len() == 8 {
-        let (l, r) = (fd(6)?, fd(7)?);
-        if l == r || [f, d].contains(&l) || [f, d].contains(&r) {
-            return Err(usage("duplicate handoff descriptor"));
-        }
-        cloexec(l)?;
-        cloexec(r)?;
-        // Private request and lease are distinct inherited descriptors.
-        let (lease, read) = unsafe { (File::from_raw_fd(l), File::from_raw_fd(r)) };
+    if let Some((lease, read)) = remote {
         stream::begin()?;
         let restored = (|| {
             let mut req: remote::Request = stream::request(ev, read)?;

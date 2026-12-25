@@ -17,7 +17,7 @@ fn main() -> ExitCode {
 fn run() -> Result<u8> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.first().is_some_and(|x| x == "--supervise") {
-        return supervise::supervisor(&args[1..], &mut supervise::Events::new()?);
+        return supervise::supervisor(&args[1..]);
     }
     if args.first().is_some_and(|x| x == "--remote-run") {
         return remote::entry(&args[1..], &mut supervise::Events::new()?);

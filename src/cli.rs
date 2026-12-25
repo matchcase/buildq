@@ -173,6 +173,9 @@ pub fn command<T: AsRef<OsStr>>(a: &[T], len: usize) -> String {
         .map(|x| quote(x.as_ref()))
         .collect::<Vec<_>>()
         .join(" ");
+    display_command(&text, len)
+}
+fn display_command(text: &str, len: usize) -> String {
     let line = safe(&text.split_whitespace().collect::<Vec<_>>().join(" "));
     if len == 140 && line.chars().count() > 140 {
         format!("{}...", line.chars().take(137).collect::<String>())
@@ -225,12 +228,7 @@ pub fn status(rows: Vec<serde_json::Value>, json: bool) -> Result<u8> {
                 .filter_map(|x| x.as_str())
                 .collect();
             let cmd = if args.is_empty() {
-                let s = clean(&j["command"]);
-                if s.chars().count() > 140 {
-                    format!("{}...", s.chars().take(137).collect::<String>())
-                } else {
-                    s
-                }
+                display_command(j["command"].as_str().unwrap_or("?"), 140)
             } else {
                 command(&args, 140)
             };

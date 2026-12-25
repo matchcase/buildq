@@ -366,6 +366,13 @@ fn precedence_and_fixed_deadline() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     signal(job.id(), libc::SIGTERM);
     signal(job.id(), libc::SIGINT);
+    // Stay below the first deadline while sending additional batches.
+    while start.elapsed().as_secs_f64() < 4.95 {
+        for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+            signal(job.id(), sig)
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(job.wait().unwrap().code(), Some(130));
     assert!(start.elapsed().as_secs_f64() < 5.9);
     assert_eq!(f.json(&["logs", "--json"])[0]["exit"], 130)
@@ -485,4 +492,64 @@ fn direct_argv_and_streams() {
         format!("{}\ninherited\n--\n\na\nb\nstdin", f.path("work").display())
     );
     assert_eq!(o.stderr, b"separate");
+}
+
+#[test]
+fn reject_invented_inherited_descriptors_and_invalid_records() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    let test = r#"import fcntl,json,os,pathlib,subprocess,sys
+q=pathlib.Path(os.environ["BUILDQ_STATE"])
+name="00000000000000000001-fixture.job"
+with (q/name).open('x+b') as ticket:
+    fcntl.flock(ticket,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    d=os.open(q,os.O_DIRECTORY|os.O_RDONLY)
+    t=ticket.fileno()
+    ro=os.open(q/name,os.O_RDONLY)
+    r,w=os.pipe()
+    def run(f,folder,extra=(),expected=2,filename=name):
+        args=[sys.argv[1],"--supervise",str(f),str(folder),filename,str(q),"main","0",*map(str,extra)]
+        p=subprocess.run(args,pass_fds=(t,d,r,w,ro),start_new_session=True,timeout=3,stderr=subprocess.PIPE)
+        assert p.returncode==expected,(args,p)
+    for a,b in [(3,4),(t,t),(d,t),(ro,d),(t,r),(r,d),(t,1000000)]:
+        if a==t and b==d: continue
+        run(a,b)
+    run(t,d,filename="00000000000000000001-other.job")
+    for extra in [(ro,r),(ro,r,"0:0","0:0"),(ro,w,"0:0","0:0"),(ro,t,"0:0","0:0"),(ro,1000000,"0:0","0:0")]:
+        run(t,d,extra)
+    for argv in ([],[""]):
+        ticket.seek(0)
+        ticket.truncate()
+        ticket.write(json.dumps(dict(command='true',argv=argv,directory=os.getcwd(),queued=1,cancel_v1=True)).encode()+b'\n')
+        ticket.flush()
+        run(t,d,expected=1)
+p=subprocess.run([sys.argv[1],"--supervise","3","4",name,str(q),"main","0"],start_new_session=True,timeout=3)
+assert p.returncode==2
+"#;
+    let mut py = std::process::Command::new("python3");
+    f.setup(&mut py);
+    expect(py.args(["-c", test, BIN]), 0);
+}
+
+#[test]
+fn only_object_tickets_and_normalized_sparse_status() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    let n = "queue/00000000000000000001-legacy.job";
+    f.write(n, "[\"true\",null,\".\",null,null,null,null,false]\n");
+    let live = File::open(f.path(n)).unwrap();
+    live.try_lock().unwrap();
+    assert!(f.status()["admission_error"].is_string());
+    f.run(&["true"], 1);
+    f.write(
+        n,
+        "{\"command\":\" one   two\\n\\t three \",\"directory\":\".\"}\n",
+    );
+    let text = f.run(&["status", "--local"], 0);
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("  one two three  in .")
+    );
+    assert!(f.status()["admission_error"].is_null());
 }

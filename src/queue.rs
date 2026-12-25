@@ -126,7 +126,7 @@ struct Job {
     running: bool,
     error: Option<String>,
 }
-fn number(n: &OsStr) -> Option<u128> {
+pub(crate) fn number(n: &OsStr) -> Option<u128> {
     let stem = n.as_bytes().strip_suffix(b".job")?;
     let (p, s) = stem.split_at_checked(20)?;
     if p.iter().all(u8::is_ascii_digit) && s.starts_with(b"-") && s.len() > 1 {
@@ -146,6 +146,11 @@ fn read(f: &File) -> io::Result<(Record, bool)> {
         .iter()
         .position(|&b| b == b'\n')
         .ok_or_else(|| io::Error::other("missing LF"))?;
+    // Serde also accepts positional arrays for structs. Check the token
+    // directly so the byte visitor still receives legacy surrogate escapes.
+    if data[..i].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(io::Error::other("ticket must be a JSON object"));
+    }
     let r: Record = serde_json::from_slice(&data[..i])?;
     if r.command.is_none() || r.directory.is_none() {
         return Err(io::Error::other("missing command or directory"));
@@ -312,6 +317,7 @@ impl Ticket {
             file,
             argv: r
                 .argv
+                .filter(|a| a.first().is_some_and(|w| !w.0.is_empty()))
                 .ok_or_else(|| fail("missing command"))?
                 .into_iter()
                 .map(|w| w.0)

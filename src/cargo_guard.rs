@@ -11,14 +11,19 @@ pub fn check(a: &[OsString]) -> Result<()> {
         return Ok(());
     };
     let mut filters = Vec::new();
-    while let Some(arg) = args.next() {
+    let mut skip = false;
+    for arg in args {
         if arg == "--" {
             break;
+        }
+        if skip {
+            skip = false;
+            continue;
         }
         if !arg.as_bytes().starts_with(b"-") {
             filters.push(arg)
         } else if VALUE.split_whitespace().any(|v| v == arg) {
-            args.next();
+            skip = true;
         }
     }
     if filters.len() > 1 {
@@ -34,6 +39,12 @@ pub fn check(a: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separator_after_value_flag() {
+        for flag in VALUE.split_whitespace() {
+            check(&["cargo", "test", flag, "--", "one", "two"].map(OsString::from)).unwrap();
+        }
+    }
     #[test]
     fn filters() {
         for flag in VALUE.split_whitespace() {
