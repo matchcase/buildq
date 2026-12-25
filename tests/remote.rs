@@ -1,0 +1,360 @@
+mod common;
+use common::*;
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+const SSH: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+home = Path.home()
+os.chdir(home)
+args = sys.argv[1:]
+with open("calls", "a") as out:
+    print(json.dumps(args), file=out)
+i = args.index("buildbox.example.com")
+op = " ".join(args[i+1:])
+if op.endswith("--remote-run run"):
+    if os.getenv("PAUSE_CLAIM"):
+        Path("uploaded").touch()
+        for _ in range(1500):
+            if Path("claim").exists(): break
+            time.sleep(.01)
+        else: sys.exit(42)
+    if os.getenv("BREAK_CWD"):
+        path = next(home.glob("buildq-remote/*/generations/*/input/work/sub"))
+        path.rename(path.with_name("old"))
+        path.symlink_to(home)
+    if os.getenv("BAD_FRAME"):
+        os.write(1, b"\x04\x00\x00\x00\x01\x00" * 2)
+        sys.exit(0)
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL":"C"}
+os.execve("/bin/sh", ["sh", "-c", op], env)
+"#;
+const BASE: &str = "[remotes.box]\nhost='buildbox.example.com'\nremote_bin='path'\nsync_mode='cwd'\nmin_free_gb=0\nmin_mem_gb=0\nmax_base_gb=2\n";
+fn fixture() -> Fixture {
+    let f = Fixture::new();
+    f.script("bin/ssh", SSH);
+    symlink(BIN, f.path("bin/buildq")).unwrap();
+    for prog in ["rsync", "python3"] {
+        if let Some(path) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join(prog))
+            .find(|p| p.is_file())
+        {
+            symlink(path, f.path("bin").join(prog)).unwrap()
+        }
+    }
+    f.write("config", BASE);
+    f
+}
+fn calls(f: &Fixture) -> Vec<Vec<String>> {
+    fs::read_to_string(f.path("home/calls"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+fn remote(f: &Fixture) -> Command {
+    let mut c = f.cmd();
+    c.args(["--remote", "box", "--"]);
+    c
+}
+fn records(f: &Fixture) -> Vec<serde_json::Value> {
+    let Ok(rd) = f.path("home/buildq-remote/.queue/logs").read_dir() else {
+        return vec![];
+    };
+    rd.flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap())
+        .collect()
+}
+#[test]
+fn preflight_policy() {
+    let f = fixture();
+    fs::create_dir(f.path("work/.git")).unwrap();
+    for line in [
+        "other=true",
+        "nice=9",
+        "jobs=0",
+        "ssh_args=['-F','x']",
+        "ssh_args=['-o','ProxyCommand=x']",
+        "ssh_args=['-p','0']",
+        "forward_env=['LD_PRELOAD']",
+        "forward_env=['CARGO_BUILD_BUILD_DIR']",
+        "remote_base='foo/../bar'",
+        "cargo_target_dir='/tmp'",
+        "sync_excludes=['!']",
+        "sync_excludes=['. rules']",
+        "sync_excludes=['merge rules']",
+    ] {
+        f.write("config", &format!("{BASE}{line}\n"));
+        expect(remote(&f).arg("true"), 2);
+    }
+    f.write("config", &format!("{BASE}deny_subcommands=['run']\n"));
+    for s in [
+        "cargo check && cargo run",
+        "cargo +stable r",
+        "cargo test --config foo",
+        "cargo build --target-dir=t",
+        "cargo build --artifact-dir x",
+        "'cargo",
+    ] {
+        expect(remote(&f).args(["sh", "-c", s]), 2);
+    }
+    f.write(
+        "config",
+        &format!("trusted_repos=['{}']\n{BASE}", f.path("work").display()),
+    );
+    f.chmod("config", 0o600);
+    for line in [
+        "host='redirect.invalid'",
+        "extra_paths=['../home']",
+        "sync_excludes=['!']",
+        "ssh_args=['-i','file']",
+        "forward_env=['SECRET']",
+        "deny_subcommands=['build']",
+    ] {
+        f.write("work/.buildq.toml", &format!("[remotes.box]\n{line}\n"));
+        expect(remote(&f).args(["cargo", "build"]), 2);
+    }
+    assert!(!f.path("home/calls").exists());
+    assert!(!f.path("queue").exists());
+}
+#[test]
+fn transport_exclusions_overlay_and_status() {
+    let f = fixture();
+    let config = format!(
+        "{BASE}ssh_args=[\"-i\", \"a b'c\\\"d\\\\e\", \"-p\", \"22\"]\nsync_excludes=['private*']\nextra_paths=['../sibling']\nforward_env=['EXPLICIT']\n"
+    );
+    f.write("config", &config);
+    f.write("work/.buildq.toml", "THIS IS NOT TOML");
+    for root in ["work", "work/deep", "sibling"] {
+        fs::create_dir_all(f.path(root)).unwrap();
+        for dir in ["target", "node_modules", "__pycache__", ".ssh"] {
+            fs::create_dir(f.path(root).join(dir)).unwrap();
+            f.write(&format!("{root}/{dir}/bad"), "secret")
+        }
+        for name in [
+            ".git",
+            ".env",
+            ".env.local",
+            "id_rsa",
+            "id_ed25519",
+            "a.key",
+            "a.pem",
+            "private-file",
+            "extra",
+            "allowed",
+        ] {
+            f.write(&format!("{root}/{name}"), "")
+        }
+    }
+    let command = "test -z \"$SECRET\" && test \"$EXPLICIT\" = hello || exit 1; find . ../sibling -type f | sort; printf '\\377\\000'; printf 'stderr-token' >&2; exit 255";
+    for trusted in [false, true] {
+        if trusted {
+            f.write(
+                "config",
+                &format!("trusted_repos=['{}']\n{config}", f.path("work").display()),
+            );
+            f.chmod("config", 0o600);
+            f.write(
+                "work/.buildq.toml",
+                "[remotes.box]\nsync_excludes=['extra','extra']\njobs=2\n",
+            );
+        }
+        let o = expect(
+            remote(&f)
+                .env("SECRET", "never")
+                .env("EXPLICIT", "hello")
+                .args(["sh", "-c", command]),
+            255,
+        );
+        assert!(o.stdout.ends_with(&[255, 0]));
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(out.matches("allowed").count(), 3);
+        assert_eq!(out.matches("extra").count(), if trusted { 0 } else { 3 });
+        for line in out.lines().filter(|x| x.starts_with('.')) {
+            assert!(
+                ["allowed", "extra", ".buildq.toml"].contains(&line.rsplit('/').next().unwrap()),
+                "{out}"
+            )
+        }
+        assert!(String::from_utf8_lossy(&o.stderr).contains("stderr-token"));
+    }
+    let q = f.json(&["status", "--json"]);
+    assert_eq!(q["queues"][1]["profile"], "box");
+    assert_eq!(q["queues"][1]["readable"], true);
+    for a in calls(&f) {
+        let end = a.iter().position(|s| s == "buildbox.example.com").unwrap();
+        let opts = &a[..end];
+        assert!(opts.contains(&"a b'c\"d\\e".into()));
+        for required in [
+            "-F",
+            "none",
+            "StrictHostKeyChecking=yes",
+            "UpdateHostKeys=no",
+            "PermitLocalCommand=no",
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+        ] {
+            assert!(opts.contains(&required.into()))
+        }
+    }
+    assert!(!f.path("queue").exists());
+    assert_eq!(records(&f).len(), 2);
+}
+#[test]
+fn auto_install_and_status_never_bootstraps() {
+    let f = fixture();
+    f.write("config", &BASE.replace("'path'", "'auto'"));
+    let q = f.json(&["status", "--json"]);
+    assert_eq!(q["queues"][1]["error"], "never installed");
+    assert!(!f.path("home/buildq-remote").exists());
+    expect(remote(&f).args(["echo", "ok"]), 0);
+    assert!(f.path("home/buildq-remote/.bin/buildq").is_file());
+    assert_eq!(f.json(&["status", "--json"])["queues"][1]["running"], 0);
+}
+#[test]
+fn capacity_and_lost_result() {
+    let f = fixture();
+    f.write(
+        "config",
+        &BASE.replace("max_base_gb=2", "max_base_gb=0.000001"),
+    );
+    expect(remote(&f).arg("true"), 75);
+    assert!(!calls(&f).iter().flatten().any(|s| s.contains("receive")));
+    f.write("config", BASE);
+    expect(remote(&f).env("BAD_FRAME", "1").arg("true"), 75);
+    assert!(records(&f).is_empty())
+}
+#[test]
+fn nofollow_intermediate() {
+    let f = fixture();
+    f.write("config", &BASE.replace("'cwd'", "'git-worktree'"));
+    fs::create_dir_all(f.path("work/sub/child")).unwrap();
+    fs::create_dir(f.path("home/child")).unwrap();
+    f.script("bin/git", "#!/bin/sh\ncd ../..; pwd\n");
+    let o = remote(&f)
+        .current_dir(f.path("work/sub/child"))
+        .env("BREAK_CWD", "1")
+        .args(["touch", "escaped"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(!f.path("home/child/escaped").exists());
+    assert_eq!(records(&f)[0]["outcome"], "refused-prepare")
+}
+#[test]
+fn eof_while_running_and_queued() {
+    let f = fixture();
+    let mut head = remote(&f)
+        .args(["sh", "-c", "touch \"$HOME/ready\"; exec sleep 40"])
+        .spawn()
+        .unwrap();
+    f.wait("home/ready");
+    fs::create_dir(f.path("different")).unwrap();
+    let mut second = remote(&f)
+        .current_dir(f.path("different"))
+        .args(["touch", "never"])
+        .spawn()
+        .unwrap();
+    until(|| f.json(&["status", "--json"])["queues"][1]["waiting"] == 1);
+    second.kill().unwrap();
+    second.wait().unwrap();
+    until(|| records(&f).len() == 1);
+    assert_eq!(records(&f)[0]["outcome"], "cancelled-waiting");
+    head.kill().unwrap();
+    head.wait().unwrap();
+    until(|| records(&f).len() == 2);
+    assert!(records(&f).iter().all(|v| v["exit"] == 143))
+}
+#[test]
+fn bounded_pipe_tail() {
+    let f = fixture();
+    let script = "import os,time\nif os.fork()==0:\n os.setsid()\n open(os.path.expanduser('~/escaped'),'w').write(str(os.getpid()))\n time.sleep(15)";
+    let now = Instant::now();
+    expect(remote(&f).args(["python3", "-c", script]), 0);
+    let pid = fs::read_to_string(f.path("home/escaped"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    signal(pid, libc::SIGKILL);
+    assert!(now.elapsed() < Duration::from_secs(5));
+    assert_eq!(records(&f)[0]["output_truncated"], true)
+}
+#[test]
+fn compiled_equal_mtime_generations_in_reverse_order() {
+    let f = fixture();
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(sysroot.status.success());
+    let bin =
+        std::path::Path::new(std::str::from_utf8(&sysroot.stdout).unwrap().trim()).join("bin");
+    for prog in ["cargo", "rustc"] {
+        symlink(bin.join(prog), f.path("bin").join(prog)).unwrap()
+    }
+    f.write(
+        "config",
+        &format!("{BASE}cargo_target_dir='artifacts/custom'\ncargo_fetch=false\n"),
+    );
+    fs::create_dir_all(f.path("work/.cargo")).unwrap();
+    f.write(
+        "work/.cargo/config.toml",
+        "[build]\nbuild-dir='../shared'\n",
+    );
+    f.write("work/Cargo.toml","[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='probe'\npath='main.rs'\n");
+    f.write("work/rust-toolchain", "stable\n");
+    let src = |x| f.write("work/main.rs", &format!("fn main(){{println!(\"{x}\")}}\n"));
+    src('A');
+    let path = f.path("work/main.rs");
+    let m = path.metadata().unwrap();
+    let script = r#"set -e
+test ! -d "$CARGO_TARGET_DIR/debug"
+test ! -d "$CARGO_BUILD_BUILD_DIR/debug"
+cargo build --offline -q
+"$CARGO_TARGET_DIR/debug/probe"
+printf '%s\n' "$PWD" "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR""#;
+    let first = remote(&f)
+        .env("PAUSE_CLAIM", "1")
+        .args(["sh", "-c", script])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.wait("home/uploaded");
+    src('B');
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(m.modified().unwrap())
+        .unwrap();
+    assert_eq!(path.metadata().unwrap().len(), m.len());
+    assert_eq!(
+        path.metadata().unwrap().modified().unwrap(),
+        m.modified().unwrap()
+    );
+    let b = expect(remote(&f).args(["sh", "-c", script]), 0);
+    f.write("home/claim", "");
+    let a = first.wait_with_output().unwrap();
+    assert!(a.status.success());
+    let lines = |o: Vec<u8>| {
+        String::from_utf8(o)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (lines(a.stdout), lines(b.stdout));
+    assert_eq!(a[0], "A");
+    assert_eq!(b[0], "B");
+    assert_eq!(a.len(), 4);
+    for i in 1..4 {
+        assert_ne!(a[i], b[i])
+    }
+    assert!(a[2].ends_with("out/artifacts/custom"));
+    assert!(b[3].ends_with("/build"));
+}

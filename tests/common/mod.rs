@@ -51,6 +51,7 @@ impl Fixture {
         self.0.join(s)
     }
     pub fn write(&self, n: &str, data: &str) {
+        assert!(!self.path(n).is_symlink());
         fs::write(self.path(n), data).unwrap()
     }
     pub fn chmod(&self, n: &str, mode: u32) {
