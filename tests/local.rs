@@ -1,0 +1,272 @@
+mod common;
+use common::*;
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    os::unix::ffi::OsStrExt,
+    process::Stdio,
+    time::Instant,
+};
+
+#[test]
+fn cli_precedes_state() {
+    let f = Fixture::new();
+    for a in [
+        "--bad",
+        "wait 1 2",
+        "cancel 1 2",
+        "status --all --fast",
+        "--lane ../x true",
+        "--fast --remote p true",
+        "--",
+        "cancel",
+        "logs --last -1",
+        "cargo test a b",
+        "--remote p cargo +stable t foo bar",
+    ] {
+        f.run(&a.split_whitespace().collect::<Vec<_>>(), 2);
+    }
+    for a in ["wait --help", "--help", "--version", "logs --help"] {
+        assert!(
+            !f.run(&a.split_whitespace().collect::<Vec<_>>(), 0)
+                .stdout
+                .is_empty()
+        )
+    }
+    assert!(!f.path("queue").exists());
+    f.script("bin/-x", "#!/bin/sh\nexit 42\n");
+    f.run(&["-x"], 2);
+    f.run(&["--", "-x"], 42);
+    f.script("bin/status", "#!/bin/sh\nexit 255\n");
+    f.run(&["--", "status"], 255);
+}
+#[test]
+fn bytes_and_exec() {
+    let f = Fixture::new();
+    let raw = b"\x80\\udcff\n\xff";
+    let o = expect(
+        f.cmd()
+            .args(["--", "printf", "%s"])
+            .arg(OsStr::from_bytes(raw)),
+        0,
+    );
+    assert_eq!(o.stdout, raw);
+    let log = f.json(&["logs", "--json"]);
+    assert_eq!(log[0]["command_bytes"][2], serde_json::json!(raw));
+    f.script("bin/plain", "touch surprise\n");
+    f.write("bin/denied", "x");
+    for (prog, rc) in [("missing", 127), ("plain", 1), ("denied", 126)] {
+        f.run(&[prog], rc);
+        f.run(&[BIN, "--", prog], rc);
+    }
+    assert!(!f.path("work/surprise").exists());
+    f.script("work/denied", "#!/bin/sh\nexit 24\n");
+    expect(
+        f.cmd()
+            .arg("denied")
+            .env("PATH", format!("{}/bin:", f.0.display())),
+        24,
+    );
+    f.run(&["sh", "-c", "kill -TERM $$"], 143);
+    assert_eq!(f.json(&["logs", "--json"]).as_array().unwrap().len(), 9);
+}
+#[test]
+fn disk_and_read_only() {
+    let f = Fixture::new();
+    expect(
+        f.cmd()
+            .env("CARGO_TARGET_DIR", "absent/target")
+            .env("BUILDQ_MIN_FREE_GB", "1e12")
+            .args(["touch", "ran"]),
+        75,
+    );
+    assert!(!f.path("work/ran").exists() && !f.path("work/absent").exists());
+    assert_eq!(f.json(&["logs", "--json"])[0]["outcome"], "refused-disk");
+    f.write("queue/debris.job", "garbage");
+    f.chmod("queue", 0o555);
+    let before = f.path("queue").metadata().unwrap().modified().unwrap();
+    let q = f.status();
+    assert_eq!(q["running"], 0);
+    assert!(f.path("queue/debris.job").exists());
+    assert_eq!(
+        before,
+        f.path("queue").metadata().unwrap().modified().unwrap()
+    );
+    assert!(!f.path("runtime/queue").exists());
+    f.chmod("queue", 0o700);
+    fs::remove_file(f.path("queue/queue.lock")).unwrap();
+    assert_eq!(f.status()["readable"], false);
+    assert!(!f.path("queue/queue.lock").exists());
+    f.run(&["true"], 0);
+    assert!(!f.path("queue/debris.job").exists());
+}
+const ONE: &str = "00000000000000000001-py.job";
+fn lock(f: &Fixture, n: &str, marker: &str) -> File {
+    let path = f.path("queue").join(n);
+    fs::write(
+        &path,
+        format!("{{\"command\":\"sleep\",\"directory\":\".\",\"pid\":1}}\n{marker}"),
+    )
+    .unwrap();
+    let file = File::open(path).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+#[test]
+fn fail_closed_even_for_nested_and_waiting() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    let head = lock(&f, ONE, "running\n");
+    let mut waiting = f.cmd().args(["touch", "ran"]).spawn().unwrap();
+    until(|| f.status()["waiting"] == 1);
+    for n in [
+        "1-old.job",
+        "word.job",
+        "100000000000000000001-s.job",
+        "00000000000000000001-second.job",
+        "00000000000000000000-zero.job",
+        "00000000000000000003-x.job",
+    ] {
+        let bad = lock(&f, n, "running\n");
+        let q = f.status();
+        assert!(q["admission_error"].is_string());
+        assert!(q["jobs"].as_array().unwrap().len() >= 2);
+        expect(
+            f.cmd().env("BUILDQ_ACTIVE_JOB", ONE).args(["touch", "ran"]),
+            1,
+        );
+        f.run(&["true"], 1);
+        if n == "1-old.job" {
+            assert_eq!(waiting.wait().unwrap().code(), Some(1))
+        }
+        drop(bad);
+    }
+    drop(head);
+    assert!(!f.path("work/ran").exists());
+    f.run(&["true"], 0);
+    assert!(
+        f.json(&["logs", "--json"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["outcome"] == "aborted")
+    );
+}
+#[test]
+fn interrupt_stalled_guard() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    let l = File::open(f.path("queue/queue.lock")).unwrap();
+    l.try_lock().unwrap();
+    for (a, s) in [
+        (vec!["status", "--local"], libc::SIGINT),
+        (vec!["true"], libc::SIGTERM),
+    ] {
+        let mut c = f.cmd().args(a).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let start = Instant::now();
+        signal(c.id(), s);
+        until(|| c.try_wait().unwrap().is_some());
+        assert_eq!(c.wait().unwrap().code(), Some(128 + s));
+        assert!(start.elapsed().as_secs() < 1);
+    }
+}
+#[test]
+fn lanes_wait_and_cancel() {
+    let f = Fixture::new();
+    let head = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "touch ready; while ! test -e go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ready");
+    let mut wait = f.cmd().args(["wait", "."]).spawn().unwrap();
+    let fast = f
+        .cmd()
+        .args([
+            "--light",
+            "sh",
+            "-c",
+            "touch fast; while ! test -e go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/fast");
+    f.run(&["--lane", "link", "true"], 0);
+    let mut children = vec![];
+    for opt in ["--check", "--fast"] {
+        children.push(f.cmd().args([opt, "true"]).spawn().unwrap())
+    }
+    until(|| f.json(&["status", "--local", "--all", "--json"])["queues"][1]["waiting"] == 2);
+    let mut c = f.cmd().args(["touch", "never"]).spawn().unwrap();
+    until(|| f.status()["waiting"] == 1);
+    f.run(&["cancel", &c.id().to_string()], 0);
+    assert_eq!(c.wait().unwrap().code(), Some(143));
+    assert!(!f.path("work/never").exists());
+    assert!(wait.try_wait().unwrap().is_none());
+    f.write("work/go", "");
+    for mut c in [head, fast, wait].into_iter().chain(children) {
+        assert!(c.wait().unwrap().success())
+    }
+    assert_eq!(
+        f.json(&["logs", "--last", "0", "--json"]),
+        serde_json::json!([])
+    );
+    f.run(&["cancel", "1"], 1);
+    f.run(&["wait"], 0);
+}
+#[test]
+fn detached_owner_and_group_escalation() {
+    let f = Fixture::new();
+    let mut c = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$ > worker; exec sleep 40' & wait",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.wait("work/worker");
+    let pid: i32 = fs::read_to_string(f.path("work/worker"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert_eq!(f.status()["running"], 1);
+    let mut next = f.cmd().args(["touch", "done"]).spawn().unwrap();
+    until(|| f.status()["waiting"] == 1);
+    let t = Instant::now();
+    f.run(&["cancel", "1"], 0);
+    f.wait("work/done");
+    assert!(next.wait().unwrap().success());
+    assert!(t.elapsed().as_secs() >= 5);
+    until(||unsafe{libc::kill(pid,0)!=0}||fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|v|v.contains(") Z ")));
+    let logs = f.json(&["logs", "--json"]);
+    assert_eq!(logs.as_array().unwrap().len(), 2);
+    assert_eq!(logs[1]["exit"], 143);
+}
+#[test]
+fn fallback() {
+    let f = Fixture::new();
+    f.write("queue", "blocked");
+    f.run(&["true"], 0);
+    assert!(f.path("runtime/queue/queue.lock").exists());
+    assert_eq!(f.status()["readable"], false);
+    f.write("runtime/queue-fast", "blocked");
+    expect(
+        f.cmd()
+            .env("BUILDQ_STATE", f.path("queue/sub"))
+            .args(["--fast", "true"]),
+        0,
+    );
+    assert!(f.path("runtime/sub-fast/queue.lock").exists());
+}
