@@ -87,24 +87,86 @@ fn available() -> Option<u64> {
     parse_mem(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 #[cfg(target_os = "macos")]
-fn available() -> Option<u64> {
-    // HOST_VM_INFO64 reports speculative pages within free_count.
-    unsafe {
-        let mut vm: libc::vm_statistics64 = std::mem::zeroed();
+mod mach {
+    // The libc wrappers for mach_host_self and mach_task_self are deprecated.
+    // Darwin defines mach_task_self() as the task's borrowed mach_task_self_.
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    struct HostRight(libc::mach_port_t);
+    impl HostRight {
+        fn acquire() -> Option<Self> {
+            // Each successful call adds one user reference to the send right.
+            let port = unsafe { mach_host_self() };
+            if port == 0 { None } else { Some(Self(port)) }
+        }
+    }
+    impl Drop for HostRight {
+        fn drop(&mut self) {
+            // Drop only our host reference, including on failed statistics calls.
+            unsafe {
+                mach_port_deallocate(mach_task_self_, self.0);
+            }
+        }
+    }
+
+    pub(super) fn available() -> Option<u64> {
+        let host = HostRight::acquire()?;
+        let mut vm = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
-        if libc::host_statistics64(
-            libc::mach_host_self(),
-            libc::HOST_VM_INFO64,
-            (&raw mut vm).cast(),
-            &mut count,
-        ) != 0
-        {
+        // Count is in integer_t words. Only read a successful complete reply.
+        let result = unsafe {
+            libc::host_statistics64(
+                host.0,
+                libc::HOST_VM_INFO64,
+                vm.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if result != 0 || count != libc::HOST_VM_INFO64_COUNT {
             return None;
         }
-        let size = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
-        (vm.free_count as u64 + vm.inactive_count as u64).checked_mul(size)
+        let vm = unsafe { vm.assume_init() };
+        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        // HOST_VM_INFO64 includes speculative pages in free_count.
+        (u64::from(vm.free_count) + u64::from(vm.inactive_count)).checked_mul(size)
+    }
+
+    #[test]
+    fn repeated_samples_release_host_right() {
+        unsafe extern "C" {
+            fn mach_port_get_refs(
+                task: libc::mach_port_t,
+                name: libc::mach_port_t,
+                right: u32,
+                refs: *mut u32,
+            ) -> libc::kern_return_t;
+        }
+        let host = HostRight::acquire().unwrap();
+        let refs = || {
+            let mut n = 0;
+            // MACH_PORT_RIGHT_SEND is zero. Keep one reference throughout.
+            assert_eq!(
+                unsafe { mach_port_get_refs(mach_task_self_, host.0, 0, &mut n) },
+                0
+            );
+            n
+        };
+        let before = refs();
+        for _ in 0..32 {
+            let _ = available();
+        }
+        assert_eq!(refs(), before);
     }
 }
+#[cfg(target_os = "macos")]
+use mach::available;
 pub fn memory(floor: f64, ev: &mut crate::supervise::Events) -> Result<()> {
     let mut samples = 0;
     if floor <= 0. {

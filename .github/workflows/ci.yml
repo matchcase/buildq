@@ -35,6 +35,13 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
         if: matrix.rust == 'stable'
       - run: cargo test --locked --all-targets
+      - name: Build release without local source paths
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=home --remap-path-prefix=$PWD=." cargo build --release --locked
+          if LC_ALL=C grep -aFq "$HOME/" target/release/buildq; then
+            echo "Found a home directory path in the release binary" >&2
+            exit 1
+          fi
       - name: Stress
         if: github.event_name == 'workflow_dispatch' && matrix.rust == 'stable'
         run: cargo test --locked --test stress -- --ignored --test-threads=1
