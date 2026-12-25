@@ -76,6 +76,10 @@ pub struct Plan {
     cwd: Vec<String>,
     policy: Profile,
     estimate: u64,
+    // Older owner records remain readable for recovery. New reservations
+    // require the entry count to bound destination allocation slack.
+    #[serde(default)]
+    entries: u64,
 }
 impl Plan {
     pub(crate) fn validate(&mut self) -> Result<()> {
@@ -346,34 +350,44 @@ fn matches_filter(rel: &Path, is_dir: bool, p: &Profile, usage: FilterUse) -> Re
     Ok(false)
 }
 
-fn entry_bytes(m: &std::fs::Metadata) -> u64 {
-    // Account for the directory entry, metadata, allocation rounding and
-    // source blocks. Sparse files can expand in transit.
-    let rounded = m.len().div_ceil(4096).saturating_mul(4096);
-    8192u64.saturating_add(rounded.max(m.blocks().saturating_mul(512)))
+#[derive(Default)]
+struct UploadSize {
+    bytes: u64,
+    entries: u64,
+}
+impl UploadSize {
+    fn add(&mut self, m: &std::fs::Metadata) {
+        // Sparse inputs can expand in transit. Keep any larger allocation
+        // reported on the source, but defer block rounding to the receiver.
+        self.bytes = self
+            .bytes
+            .saturating_add(m.len().max(m.blocks().saturating_mul(512)));
+        self.entries = self.entries.saturating_add(1);
+    }
 }
 fn estimate(
     parent: &Path,
     rel: &Path,
     p: &Profile,
+    size: &mut UploadSize,
     visit: &mut impl FnMut(&Path) -> Result<()>,
-) -> Result<u64> {
+) -> Result<()> {
     let path = parent.join(rel);
     let m = path.symlink_metadata()?;
     if matches_filter(rel, m.is_dir(), p, FilterUse::Estimate)? {
-        return Ok(0);
+        return Ok(());
     }
     visit(rel)?;
-    let mut size = entry_bytes(&m);
+    size.add(&m);
     if m.is_dir() {
         for child in path.read_dir()? {
             let name = child?.file_name();
-            size = size.saturating_add(estimate(parent, &rel.join(name), p, visit)?);
+            estimate(parent, &rel.join(name), p, size, visit)?;
         }
     }
-    Ok(size)
+    Ok(())
 }
-fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, u64)> {
+fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, UploadSize)> {
     let parent = root
         .parent()
         .ok_or_else(|| usage("cannot upload filesystem root"))?;
@@ -385,7 +399,10 @@ fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, 
         }
     }
     let mut sources = vec![];
-    let mut size = 65536u64;
+    let mut size = UploadSize {
+        bytes: 65536,
+        entries: 0,
+    };
     for path in std::iter::once(root.to_owned()).chain(p.extra_paths.iter().map(|s| root.join(s))) {
         let actual = path
             .canonicalize()
@@ -417,10 +434,10 @@ fn sources(root: &Path, p: &Profile, ev: &mut Events) -> Result<(Vec<OsString>, 
             }
             // --relative also creates implied parents of nested extras.
             if relative != rel {
-                size = size.saturating_add(entry_bytes(&walk.symlink_metadata()?))
+                size.add(&walk.symlink_metadata()?)
             }
         }
-        size = size.saturating_add(estimate(parent, rel, p, &mut |_| ev.check())?);
+        estimate(parent, rel, p, &mut size, &mut |_| ev.check())?;
         sources.push(actual)
     }
     Ok((
@@ -484,7 +501,8 @@ pub fn submit(s: &Settings, name: &str, a: Vec<OsString>, ev: &mut Events) -> Re
         nonce: nonce.clone(),
         cwd,
         policy: p.clone(),
-        estimate,
+        estimate: estimate.bytes,
+        entries: estimate.entries,
     };
     // SSH credentials, local paths and filters are client-only data.
     plan.policy.ssh_args.clear();
@@ -708,9 +726,9 @@ mod tests {
             let dest = root.join(format!("dst-{i}"));
             fs::create_dir(&dest).unwrap();
             let mut estimated = BTreeSet::new();
-            let mut bytes = 0;
+            let mut size = UploadSize::default();
             for src in ["work", "remote", "src"] {
-                bytes += estimate(&root, Path::new(src), &profile, &mut |path| {
+                estimate(&root, Path::new(src), &profile, &mut size, &mut |path| {
                     estimated.insert(path.to_owned());
                     Ok(())
                 })
@@ -734,6 +752,8 @@ mod tests {
             assert!(result.success());
             let mut actual = BTreeSet::new();
             let transferred = received(&dest, &dest, &mut actual);
+            assert_eq!(size.entries, estimated.len() as u64);
+            let bytes = storage::reservation_bytes(size.bytes, size.entries, 4096).unwrap();
             assert!(bytes >= transferred, "{rule}: {bytes} < {transferred}");
             assert!(
                 actual.is_subset(&estimated),

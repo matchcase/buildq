@@ -589,6 +589,31 @@ fn bootstrap_file(bin: &Dir, name: &str) -> Result<File> {
     }
     Ok(f)
 }
+// Each entry can lose up to unit-1 bytes to independent block rounding.
+// Retain two additional destination blocks per entry for metadata. Work
+// in checked arithmetic so oversized projections fail before publication.
+pub(super) fn reservation_bytes(bytes: u64, entries: u64, unit: u64) -> Result<u64> {
+    if entries == 0 {
+        return Err(temp("upload estimate lacks entry count"));
+    }
+    let unit = unit.max(4096);
+    let count = entries
+        .checked_mul(3)
+        .and_then(|n| bytes.div_ceil(unit).checked_add(n));
+    count
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| temp("upload reservation overflow"))
+}
+
+fn allocation_unit(d: &Dir) -> Result<u64> {
+    let mut stat = std::mem::MaybeUninit::zeroed();
+    // Query the pinned destination directory, on the generation filesystem.
+    fs::cv(unsafe { libc::fstatvfs(d.as_raw_fd(), stat.as_mut_ptr()) })
+        .map_err(|e| temp(format!("destination allocation probe failed: {e}")))?;
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.f_bsize.max(stat.f_frsize).max(4096))
+}
+
 pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
     let s = Store::open(&p.policy.remote_base, &p.key, true)?;
     // A reservation can wait on the worktree lock for longer than the
@@ -604,6 +629,7 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
     } else {
         None
     };
+    let bytes = reservation_bytes(p.estimate, p.entries, allocation_unit(&s.gens)?)?;
     let mut retry = true;
     let _locks = loop {
         let locks = s.locks(ev)?;
@@ -612,7 +638,7 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
         if let Err(e) = s.sweep_bootstraps(logs::now()) {
             warn(format!("bootstrap cleanup deferred: {}", e.1));
         }
-        match s.check(&p.policy, p.estimate, true, None, ev) {
+        match s.check(&p.policy, bytes, true, None, ev) {
             Ok(()) => break locks,
             Err(e) if e.0 == 75 && retry => {
                 drop(locks);
@@ -649,7 +675,7 @@ pub fn reserve(p: Plan, ev: &mut Events) -> Result<Tokens> {
             uid: fs::uid(),
             dev: m.dev(),
             ino: m.ino(),
-            bytes: p.estimate,
+            bytes,
             plan: p,
             phase: Phase::Reserved,
             time: 0.,
@@ -802,4 +828,30 @@ fn orphaned_bootstraps_expire_without_unpinning_other_generations() {
         bin.read(name).unwrap();
     }
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn destination_blocks_cover_individually_rounded_files() {
+    let unit = 65536u64;
+    let files = [
+        0,
+        1,
+        4095,
+        4096,
+        4097,
+        unit - 1,
+        unit,
+        unit + 1,
+        3 * unit + 1,
+    ];
+    for sizes in [&files[..], &[1u64; 1024][..]] {
+        let entries = sizes.len() as u64;
+        let actual = sizes.iter().map(|n| n.div_ceil(unit) * unit).sum::<u64>();
+        let reserved = reservation_bytes(sizes.iter().sum(), entries, unit).unwrap();
+        assert!(reserved >= actual + 2 * unit * entries);
+        assert_eq!(reserved % unit, 0);
+    }
+    assert!(reservation_bytes(1, 0, unit).is_err());
+    assert!(reservation_bytes(u64::MAX, 1, unit).is_err());
+    assert!(reservation_bytes(1, u64::MAX, unit).is_err());
 }
