@@ -307,6 +307,7 @@ fn sparse_tickets_limits_and_reused_identity() {
         f.run(&["cancel", "2"], if rust { 0 } else { 1 });
         assert!(bystander.try_wait().unwrap().is_none());
         assert_eq!(f.path(&format!("queue/{name}.cancel")).exists(), rust);
+        l.unlock().unwrap();
         drop(l);
     }
     bystander.kill().unwrap();
@@ -395,4 +396,93 @@ fn queued_submitter_survives_executable_replacement() {
     f.write("work/go", "");
     assert!(head.wait().unwrap().success());
     assert!(waiter.wait().unwrap().success());
+}
+
+#[test]
+fn admission_is_rechecked_in_detached_image() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    // Simulate the submitter at the exact handoff boundary. An injected
+    // running non-head owns a real flock before the supervisor reacquires.
+    let test = r#"import os, json, fcntl, pathlib, sys, time, subprocess
+q=pathlib.Path(os.environ["BUILDQ_STATE"])
+head=q/"00000000000000000001-first.job"
+bad=q/"00000000000000000002-bad.job"
+record=dict(command='touch',argv=['touch','never'],directory=os.getcwd(),pid=os.getpid(),queued=time.time(),cancel_v1=True)
+with head.open('x+b') as ticket, bad.open('x+b') as blocker:
+    for f in [ticket,blocker]:
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        f.write(json.dumps(record).encode()+b'\n')
+        f.flush()
+    blocker.write(b'running\n')
+    blocker.flush()
+    d=os.open(q,os.O_DIRECTORY|os.O_RDONLY)
+    args=[sys.argv[1],'--supervise',str(ticket.fileno()),str(d),head.name,str(q),'main','0']
+    p=subprocess.run(args,pass_fds=(ticket.fileno(),d),start_new_session=True,timeout=4)
+    assert p.returncode==1
+    assert b'running' not in head.read_bytes()
+    assert bad.exists()
+    log=json.loads((q/'logs'/(head.stem+'.json')).read_bytes())
+    assert log['outcome']=='aborted' and log['started'] is None
+"#;
+    let mut py = std::process::Command::new("python3");
+    f.setup(&mut py);
+    expect(py.args(["-c", test, BIN]), 0);
+    assert!(!f.path("work/never").exists());
+}
+#[test]
+fn safe_uid_parent_and_failed_persistence() {
+    let f = Fixture::new();
+    f.write("blocked", "");
+    f.write("runtime/blocked", "");
+    let parent = format!("tmp/buildq-{}", unsafe { libc::getuid() });
+    fs::create_dir(f.path(&parent)).unwrap();
+    f.chmod(&parent, 0o755);
+    let cmd = || {
+        let mut c = f.cmd();
+        c.env("BUILDQ_STATE", f.path("blocked"));
+        c
+    };
+    let first = expect(cmd().arg("true"), 0);
+    let msg = String::from_utf8_lossy(&first.stderr);
+    assert!(msg.contains("isolated") && msg.contains("BUILDQ_STATE"));
+    assert!(f.path(&format!("{parent}/blocked/queue.lock")).is_file());
+    f.chmod(&parent, 0o777);
+    assert!(!cmd().arg("true").status().unwrap().success());
+    f.chmod(&parent, 0o755);
+    fs::create_dir(f.path("queue")).unwrap();
+    f.write("queue/logs", "blocked");
+    let o = f.run(&["sh", "-c", "exit 42"], 42);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot persist"));
+}
+#[test]
+fn direct_argv_and_streams() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let mut c = f
+        .cmd()
+        .env("MARKER", "inherited")
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$PWD\" \"$MARKER\" \"$@\"; cat; printf separate >&2",
+            "prog",
+            "--",
+            "",
+            "a\nb",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(b"stdin").unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8(o.stdout).unwrap(),
+        format!("{}\ninherited\n--\n\na\nb\nstdin", f.path("work").display())
+    );
+    assert_eq!(o.stderr, b"separate");
 }

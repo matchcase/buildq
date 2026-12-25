@@ -533,3 +533,75 @@ fn rejects_internal_bad_frames_and_destinations() {
     assert!(!f.path("home/base").exists());
     assert!(!f.path("queue").exists())
 }
+
+#[test]
+fn local_status_skips_transport_and_remote_probe_has_deadline() {
+    let f = fixture();
+    f.script(
+        "bin/ssh",
+        "#!/bin/sh\ntouch \"$HOME/contacted\"\nexec sleep 30\n",
+    );
+    f.run(&["status", "--local", "--all"], 0);
+    expect(f.cmd().env("BUILDQ_REMOTE", "1").arg("status"), 0);
+    assert!(!f.path("home/contacted").exists());
+    let now = Instant::now();
+    let rows = f.json(&["status", "--json"]);
+    assert_eq!(rows["queues"][1]["error"], "SSH timeout");
+    assert!((7.9..10.).contains(&now.elapsed().as_secs_f64()));
+    assert!(!f.path("queue").exists() && !f.path("home/buildq-remote").exists());
+}
+#[test]
+fn pipe_tail_cannot_be_extended_by_a_writer() {
+    let f = fixture();
+    let code = r#"import os,time
+if os.fork()==0:
+    os.setsid()
+    with open(os.path.expanduser('~/writer'),'w') as out: out.write(str(os.getpid()))
+    try:
+        for i in range(5000):
+            os.write(1,b'x'*512)
+            time.sleep(.002)
+    except BrokenPipeError: pass
+    open(os.path.expanduser('~/closed'),'w').close()
+"#;
+    let start = Instant::now();
+    let o = expect(remote(&f).args(["python3", "-c", code]), 0);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(o.stdout.len() >= 512);
+    f.wait("home/closed");
+    assert_eq!(records(&f)[0]["output_truncated"], true);
+    expect(remote(&f).arg("true"), 0);
+    assert_eq!(records(&f).len(), 2)
+}
+#[test]
+fn eof_during_fetch_releases_generation() {
+    let f = fixture();
+    f.write("work/rust-toolchain", "stable");
+    f.script("bin/rustc", "#!/bin/sh\necho 'rustc 1.89.0'\n");
+    f.script(
+        "bin/cargo",
+        r#"#!/bin/sh
+case "$1" in
+--version) echo 'cargo 1.89.0';;
+fetch) touch "$HOME/in-fetch"; exec sleep 30;;
+*) touch "$HOME/unexpected";;
+esac
+"#,
+    );
+    let mut child = remote(&f).args(["cargo", "check"]).spawn().unwrap();
+    f.wait("home/in-fetch");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until(|| !records(&f).is_empty());
+    assert_eq!(records(&f)[0]["outcome"], "refused-prepare");
+    assert_eq!(records(&f)[0]["exit"], 143);
+    assert!(!f.path("home/unexpected").exists());
+    until(|| {
+        mirrors(&f)
+            .join("generations")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
+    });
+}
