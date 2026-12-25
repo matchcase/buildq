@@ -1,0 +1,28 @@
+# Perpetual Stew package manifest. Edit freely; see `stew help` and docs/MANIFEST.md.
+[package]
+name = "buildq"
+description = "Zero-daemon single-binary Rust build queue for parallel coding agents"
+categories = [
+    "cli",
+    "dev",
+    "rust",
+]
+ecosystem = "rust"
+created = "2026-12-26"
+
+[package.origin]
+agent = "antigravity"
+
+[commands]
+build = "cargo build --release"
+test = "cargo test"
+install = "cargo install --path . --locked --force"
+update_deps = "cargo update"
+
+[maintain]
+schedule = "weekly"
+auto_merge = false
+auto_merge_deps = true
+deps = true
+wishes = true
+wishes_per_run = 1
