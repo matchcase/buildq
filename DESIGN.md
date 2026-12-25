@@ -1,5 +1,8 @@
 # buildq v0.1 design
 
+Copyright 2026 Sarthak Shah. Independent software available under either
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the user's choice.
+
 **Decision**  •  One Rust executable for Linux and macOS. Each submission waits in
 the foreground, runs in its original directory and streams the child's output.
 A short-lived supervisor holds the running ticket. The filesystem is the queue.
@@ -692,7 +695,7 @@ end. All copies are CLOEXEC.
    `LC_ALL=C`, multiplying the first field by 1024. Refuse **above** the
    limit or on failed required measurements with 75. Report observed
    usage, budget and cleanup options. Recheck after fetch. This is an
-   admission check, not a hard filesystem quota.
+   admission check. A filesystem quota would require separate enforcement.
 3. On Linux parse exactly [`MemAvailable:` in `/proc/meminfo`](https://docs.kernel.org/filesystems/proc.html#meminfo).
    Require a nonnegative integer in kB and multiply by 1024 with overflow
    checks. This estimates memory usable without swapping and can overstate
@@ -731,3 +734,97 @@ killing and reaping overdue clients. Limit captured bytes and concurrent
 probes. Distinguish unavailable, never installed, unreadable and timeout
 in text and JSON. Never substitute a local queue or let warnings corrupt
 JSON. Local `wait`, `cancel` and `logs` never probe hosts.
+
+## Acceptance plan
+
+Run Linux and macOS jobs at the MSRV and current stable with a committed
+lockfile. Run heavier stress suites separately. Invoke an installed queue
+wrapper outside the harness. Use absolute paths for the reference and
+candidate executables, a fresh private fixture directory per test and
+a synthetic PATH for helpers. Clear inherited `BUILDQ_ACTIVE_JOB`,
+`BUILDQ_REMOTE` and target overrides in fixture children. Make fallback
+roots private too. Never point tests at a live user queue. Compare the
+installed reference read-only, skip its external probes via `--local`
+and never invoke its host-specific mode.
+
+```sh
+buildq --fast -- cargo check --locked --offline --all-targets
+buildq -- cargo test --locked --offline
+buildq -- cargo test --locked --offline --test stress -- --ignored --test-threads=1
+buildq -- cargo build --release --locked --offline
+```
+
+### Local differential and stress tests
+
+| Exercise | Required observation |
+| --- | --- |
+| Argument corpus | Both command forms, reserved words, nested separators, empty/quoted/non-UTF-8 values, multiline scripts, inherited cwd, environment and streams. Compare exact argv bytes and exits for success, 42, 255, 126, 127 and child signals. Normalize only dynamic fields in text comparisons. |
+| Guard | Test direct Cargo paths, toolchain overrides, every separate-value option, attached flags, aliases and filters on each side of `--`. Rejection returns 2 before state or transport access. |
+| Mixed queue | Run Python head with Rust waiter and reverse. Test older sparse tickets, mtime/ctime fallback, exact second line, age boundaries, one-line quoting, ID reset, PID/ID collisions and legacy logs. Verify both implementations see one running head. |
+| FIFO | Hold a gated head. Release 64 simultaneous submitters, record actual sorted ticket order under the guard, then open the gate. Repeat 20 rounds. Assert identical start order, no overlapping in-lane intervals and no missing jobs. Demonstrate overlap across main, fast and a custom lane, and shared fast aliases. |
+| Crash reaping | Inject death before and after lock, partial write, enqueue and handoff. SIGKILL waiting submitters. Verify unlocked entries disappear on the next mutation and never in status. A live lock with dead, EPERM or recycled PID stays. A malformed live ticket must prevent a second runner. |
+| Supervision | Check SID, PGID, inherited nice 15 and floor 10. Trap each signal in a leader and worker. Let the leader exit early and a grandchild ignore TERM. Require forwarding, five-second escalation, no live group members and the original signal result. Flood signals during spawn, verify no unrelated target or zombie child. |
+| Submitter loss | Kill the submitter after handoff. A second submission must wait, then see one valid end record even with closed output. Cancel a detached worker via its ticket. Inspect inherited FDs and prove a surviving background process cannot block admission. |
+| Nested and observing | A same-lane wrapper execs once under the exact token. Stale tokens queue. Wait by ID, PID, relative directory, tilde and cwd. Add jobs during wait, reuse IDs, interrupt only the observer and check no-match exits. Cancel waiting and running jobs and inspect outcome, times and code. |
+| Disk and history | Inject statvfs values with reserved blocks, fractions, equality, disabled thresholds, inaccessible probes and a missing relative target. Verify refusal never runs the command. Exercise ENOSPC, log rename interruption, ordering ties, malformed history and `--last 0`. |
+| Read-only state | As an unprivileged user use read-only state, missing lock, unreadable lane, a stale file and unwritable temp roots. Compare directory entries, contents and mtimes before/after. Trace opens on Linux to exclude writes. Assert real path, reason, deterministic JSON and zero probes under `--local`. |
+| Fallback | Deny primary, then runtime, then every candidate. Check custom basenames, lane suffixes, warning text, explicit state, no fallback after admission, malicious symlinks and wrong ownership. |
+
+Use pipes or marker barriers for ordering and a monotonic test watchdog for
+hangs. The watchdog must terminate fixture groups and collect ticket,
+process and log evidence. Repeat the handoff and exit race cases 1,000
+times with recorded random seeds. Measure timeouts separately from child
+failures.
+
+### Remote tests without a network
+
+- Load user, XDG, explicit and trusted repository fixtures. Verify field
+  precedence, array replacement, unknown keys, invalid values, denied
+  subcommands inside shell text, untrusted overrides and reserved paths.
+- Substitute recording executables for Git, SSH, rsync, Cargo, rustc and
+  disk probes. Have fake SSH launch the real internal entry locally with
+  a disposable remote home. Check arguments and byte-exact streams, no
+  unintended environment disclosure, quoting, pinned tools, auto/PATH
+  modes, missing tools (69), sync failure (75) and a child exit 255.
+- Integrate real local rsync against that transport. Compare dirty trees,
+  ignored assets, excludes, sibling paths, cwd mode, deleted inputs and
+  same-basename repositories. Pause a job in the mirror and prove a second
+  transfer cannot mutate it. Queue two generations in reverse order.
+  Interrupt promotion at each rename and check recovery and lock release.
+- Inject free space, total usage and memory just below, at and above limits.
+  Simulate malformed probes and advance a fake clock through 15 and 300 s.
+  Verify no build starts before admission. Test fetch warnings, missing
+  offline crates, disabled gates and preparation cancellation.
+- Close stdin during request, queue, mirror contention, memory wait, fetch
+  and execution. Simulate a broken output pipe, blocked consumer, stalled
+  SSH, oversized frames and loss after child exit. Assert bounded shutdown,
+  no replay, valid remote logs for admitted tickets and no leaked locks.
+  Prove status never installs or syncs and times out independently.
+
+### Startup benchmark
+
+On 2026-12-25 the Python reference gave the following wall times on the
+Linux x86-64 development host. These are observations from one warm run.
+No Rust CLI performance claim has been measured.
+
+| Invocation | Median | p95 |
+| --- | ---: | ---: |
+| `buildq --help` | 44.75 ms | 86.00 ms |
+| `buildq status --local` | 48.78 ms | 85.69 ms |
+| `buildq -- true` | 52.81 ms | 94.38 ms |
+
+Reproduce with a single harness under `buildq --fast --`, monotonic time
+around spawn through wait, null stdio, an isolated initialized empty queue
+on tmpfs, free-space checks disabled and an empty user config. Prime once
+with `true`, rotate case order, discard five warmups per case and collect
+100 successful samples each. Report median and nearest-rank p95. Verify
+106 successful end records including priming and warmups.
+
+For release, interleave Python and the Rust release executable, with
+identical isolated state per executable. Repeat three times and publish OS,
+CPU, toolchain, filesystem, load and raw timings with the report. Target at
+least 2× lower median and lower p95 on each warm case relative to that
+same run. Separately measure cold launch, durable logs on real storage,
+100-ticket status, idle CPU and queue handoff latency under contention.
+Track clean offline build time and release size. Treat semantic or locking
+regressions as release blockers regardless of speed.
