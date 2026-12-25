@@ -271,3 +271,101 @@ fn fallback() {
     );
     assert!(f.path("runtime/sub-fast/queue.lock").exists());
 }
+
+#[test]
+fn sparse_tickets_limits_and_reused_identity() {
+    let f = Fixture::new();
+    f.run(&["true"], 0);
+    let max = lock(&f, "99999999999999999999-legacy.job", "");
+    assert_eq!(
+        f.status()["jobs"][0]["id"].to_string(),
+        "99999999999999999999"
+    );
+    f.run(&["true"], 1);
+    drop(max);
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let name = "00000000000000000002-identity";
+    for rust in [false, true] {
+        let file = format!("queue/{name}.job");
+        let pid = bystander.id();
+        f.write(&file,&format!("{{\"command\":\"true\",\"directory\":\".\",\"pid\":{pid},\"pid_start\":1,\"cancel_v1\":{rust}}}\nrunning\n"));
+        let l = File::open(f.path(&file)).unwrap();
+        l.try_lock().unwrap();
+        let m = l.metadata().unwrap();
+        use std::os::unix::fs::MetadataExt;
+        f.write(
+            &format!("queue/{name}.owner"),
+            &format!(
+                "{{\"pid\":{pid},\"start\":1,\"ticket\":\"{name}.job\",\"dev\":{},\"ino\":{}}}",
+                m.dev(),
+                m.ino()
+            ),
+        );
+        f.run(&["cancel", "2"], if rust { 0 } else { 1 });
+        assert!(bystander.try_wait().unwrap().is_none());
+        assert_eq!(f.path(&format!("queue/{name}.cancel")).exists(), rust);
+        drop(l);
+    }
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+    f.run(&["true"], 0);
+    assert!(!f.path(&format!("queue/{name}.owner")).exists());
+}
+#[test]
+fn history_ties_and_damage() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.path("queue/logs")).unwrap();
+    for id in [1, 2] {
+        f.write(&format!("queue/logs/{id}.json"),&format!("{{\"id\":{id},\"exit\":0,\"ended\":10,\"started\":null,\"queued\":null,\"outcome\":\"finished\",\"directory\":\".\",\"command\":[\"true\"]}}"));
+    }
+    f.write("queue/logs/.pending.tmp", "partial");
+    assert_eq!(f.json(&["logs", "--last", "1", "--json"])[0]["id"], 2);
+    f.write("queue/logs/broken.json", "partial");
+    let out = f.run(&["logs", "--json"], 1);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2);
+}
+#[test]
+fn priority_session_and_fds() {
+    let f = Fixture::new();
+    let script = r#"import os
+assert os.getsid(0)==os.getpgrp()==os.getpid()
+assert os.nice(0)>=15
+if os.path.isdir('/proc/self/fd'):
+    for name in os.listdir('/proc/self/fd'):
+        try: link=os.readlink('/proc/self/fd/'+name)
+        except OSError: continue
+        assert not link.endswith(('.job','queue.lock')), link
+"#;
+    let mut nice = std::process::Command::new("nice");
+    f.setup(&mut nice);
+    expect(
+        nice.args(["-n", "15", BIN, "--", "python3", "-c", script]),
+        0,
+    );
+}
+#[test]
+fn precedence_and_fixed_deadline() {
+    let f = Fixture::new();
+    let mut job = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "trap '' HUP TERM INT; touch ready; exec sleep 30",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ready");
+    let start = Instant::now();
+    signal(job.id(), libc::SIGHUP);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    signal(job.id(), libc::SIGTERM);
+    signal(job.id(), libc::SIGINT);
+    assert_eq!(job.wait().unwrap().code(), Some(130));
+    assert!(start.elapsed().as_secs_f64() < 5.9);
+    assert_eq!(f.json(&["logs", "--json"])[0]["exit"], 130)
+}
