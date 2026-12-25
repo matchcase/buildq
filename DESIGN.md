@@ -1,7 +1,8 @@
 # buildq v0.1 design
 
-Copyright 2026 Sarthak Shah. Independent software available under either
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the user's choice.
+This independent project is available under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at the user's choice. Both license files
+carry the copyright notice.
 
 One Rust executable runs on Linux and macOS. Each local submission waits in
 the foreground, runs in its original directory and streams the child's output.
@@ -25,13 +26,14 @@ buildq --remote gpu-host -- cargo test --lib
 ```
 
 The compatibility reference is the 893-line Python CLI. Both versions can
-share canonical tickets. Use Rust for cancellation throughout the rollout. Named lanes, structured queries,
-log browsing and profile-driven offloading ship together in v0.1. All
+share canonical tickets. Use Rust for cancellation throughout the rollout.
+Named lanes, structured queries, log browsing and profile-driven offloading
+ship together in v0.1. All
 machine-specific remote policy moves into user configuration.
 
 | Implementation question | Decision |
 | --- | --- |
-| How does an agent join the queue? | [CLI, lanes and exits](#public-contract) |
+| How does an agent join the queue? | [CLI, lanes and exits](#public-contract) and [migration differences](#migration-from-python) |
 | Which process owns a job? | [Queue protocol](#queue-protocol) and [supervision](#supervision-refusal-and-completion) |
 | How does a remote build keep its own inputs? | [Remote profiles](#remote-profiles) and [mirror isolation](#shipping-and-mirror-isolation) |
 | How do we verify compatibility and speed? | [Acceptance plan](#acceptance-plan) and [benchmark](#startup-benchmark) |
@@ -95,11 +97,12 @@ signal-hook = { version = "=0.3.18", default-features = false, features = ["iter
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 ```
 
-Use `std` for files, locks, time, process launching and Unix streams. Use
+Use `std` for files, locks, time and Unix streams. Use
 `libc` for the remaining OS calls, `signal-hook` for pollable signal delivery
 and `getrandom::fill` for collision-resistant filenames. Serde provides typed
 records and profiles. TOML needs parsing only. Use `shlex` for shell-word
-inspection and transport quoting, never to rebuild the local child's argv.
+inspection and POSIX remote shell quoting. Keep local argv opaque and
+encode rsync's transport argument with its own grammar.
 Use the standard test harness and subprocess fixtures, with no dev dependencies.
 
 On 2026-12-25 a disposable manifest with these pins resolved, passed
@@ -261,7 +264,8 @@ try once, and on `WouldBlock` poll signal and control FDs until the next
 retry (at most 50 ms). Watch disconnects and deadlines throughout. On
 EINTR return to event handling. Propagate other errors. Check cancellation
 again immediately on success before mutating anything. Release partial
-lock sets before waiting. Never mask cancellation across a retry loop.
+lock sets before waiting, retaining only owned lifetime resources such as
+an existing ticket or lease. Never mask cancellation across a retry loop.
 A stopped holder keeps ownership. A cancelled waiter can log and close its
 own ticket without reacquiring the guard.
 
@@ -504,9 +508,9 @@ No allocation, printing, filesystem mutation or waiting inside handlers.
   saying the command never ran. Persist `cancelled-waiting` and release.
 - At the head, block the three cancellation signals across the handoff,
   drain previously delivered requests and launch the same executable in a
-  private supervisor mode via `Command`. Start a new session in
-  [`pre_exec`](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec)
-  using [`setsid`](https://man7.org/linux/man-pages/man2/setsid.2.html).
+  private supervisor mode via the same fork/`execve` shim with an absolute
+  executable path. Start a new session using
+  [`setsid`](https://man7.org/linux/man-pages/man2/setsid.2.html) before exec.
   Pass the held ticket and any required control descriptors through this
   exec only, clearing CLOEXEC in the child. Validate the inherited descriptor
   against the ticket inode, reinstate CLOEXEC and read line one by offset
@@ -649,7 +653,7 @@ budget and synchronization policy. Defaults are defined below.
 | Fields | Defaults and validation |
 | --- | --- |
 | `host`, `remote_base` | Require a DNS name or SSH destination with optional login, no option prefixes, spaces or shell syntax. Base defaults to `buildq-remote`, a normalized relative path below the remote account home. |
-| `ssh_args` | Empty argv array. Accept validated port, identity and login options and safe connection settings. Reject commands, forwarding, alternate transports, stdin redirection and overrides of required SSH options. |
+| `ssh_args` | Empty argv array. Permit only the port, identity and login pairs specified in the [SSH policy](#one-ssh-policy). |
 | `sync_mode` | `git-worktree` uses the entire working tree. `cwd` uses just the current directory. |
 | `sync_excludes`, `extra_paths` | Empty arrays. Add exclusions to built-ins. Extra files/directories resolve relative to the source root and retain their sibling layout. |
 | `forward_env` | Default to the six names in the example. Explicit lists replace defaults. Only present keys travel. Reject invalid names, loader injection variables and overrides of PATH, HOME, queue and transport controls. |
@@ -657,7 +661,7 @@ budget and synchronization policy. Defaults are defined below.
 | `nice`, `jobs` | Default 19 and 12. Accept integers 10–19 and positive job counts. Set `CARGO_BUILD_JOBS`. [Explicit Cargo flags can override it](https://doc.rust-lang.org/cargo/reference/config.html#buildjobs). |
 | `deny_subcommands` | Default empty. Normalize common Cargo aliases and check every detected invocation. |
 | `remote_bin` | Default `auto` copies the current executable. `path` resolves a preinstalled `buildq` on the remote PATH. |
-| `cargo_target_dir` | Default `target`, a dedicated relative directory below the per-worktree base, outside synchronized inputs. |
+| `cargo_target_dir` | Default `target`, a relative subdirectory of each generation's private output root. Reject absolute paths, traversal and symlinks. |
 | `cargo_fetch` | Default true enables a preparatory Cargo fetch for Cargo jobs. False skips it. |
 
 **Repository trust.** A repository must never silently redirect a build,
@@ -680,112 +684,243 @@ before transfer. Revalidate structured fields remotely. This is a mistake
 guard. Arbitrary programs, aliases and computed shell commands require
 the same trust as running code directly on the destination.
 
+### Source selection and mandatory exclusions
+
+In `git-worktree` mode use `git rev-parse --show-toplevel` and verify the
+physical cwd belongs to the canonical root. Preserve its relative components.
+In `cwd` mode the source root is cwd and the component list is empty.
+Include dirty, untracked and ignored files subject to the filters below.
+Warn that other ignored secrets may travel. Resolve explicit extras below
+the source or its immediate parent and preserve sibling layout. Reject
+missing sources, overlaps, symlink traversal, reserved names, unsafe
+basenames and escapes. Validate top-level sources **and their ancestors**
+against the exclusions too, so an explicit source cannot bypass a filter
+by starting inside a protected directory.
+
+Use a single exclude-only compiler for every source and every profile.
+
+1. Mandatory patterns at any depth are `.git`, `target/`, `node_modules/`,
+   `__pycache__/`, `.env`, `.env.*`, `.ssh/`, `*.pem`, `*.key`, `id_rsa`
+   and `id_ed25519`. Append user exclusions, then trusted repository
+   exclusions. Ignore untrusted overlays entirely. No layer can delete,
+   replace, reorder or precede the mandatory rules.
+2. Validate decoded TOML strings as patterns **before any SSH or rsync**.
+   Reject empty patterns, surrounding whitespace, control characters
+   (including CR, LF and NUL), any `!`, leading `+`, `-`, `H`, `S`, `P`,
+   `R` or `:`, and merge directives. Reject `.` as a rule token, dot
+   merge forms with separators or modifiers, and long-form rule tokens
+   such as `merge`, `dir-merge`, `clear`, `include` or `exclude`.
+   Invalid input fails the whole request with 2. Never trim and reinterpret.
+3. Emit exactly one argv element `--filter=- <pattern>` per rule, equivalent
+   to shell notation `--filter='- <pattern>'`. The minus and space come
+   from buildq. Never give input to raw `--exclude`, a filter file, an
+   include rule or a merge option. In [rsync's rule language](https://download.samba.org/pub/rsync/rsync.1)
+   a standalone `!` can clear earlier rules. No accepted overlay can emit a
+   reset or positive rule. Adding a negative rule can only subtract files.
+
+### One SSH policy
+
+Generate one validated OpenSSH argv for **all** operations, including
+observation, bootstrap, capacity checks, rsync, cleanup and execution.
+Use [`-F none`](https://man.openbsd.org/ssh.1) to ignore system and user
+`ssh_config`. v0.1 has no opt-in for custom SSH config. Require a directly
+resolvable host and pre-provisioned host keys. Validate the destination
+separately and normalize any login once. Profile `ssh_args` may supply only
+separate option/value pairs `-p` (1–65535), `-i` (identity path) and
+`-l` (login). Reject duplicates, conflicting logins, empty or control-bearing
+values, alternate config, arbitrary `-o` options and extra destinations.
+Disable environment overrides such as `RSYNC_RSH`, `RSYNC_PROTECT_ARGS`
+and `RSYNC_OLD_ARGS` when constructing rsync's environment.
+
+Apply [OpenSSH options](https://man.openbsd.org/ssh_config.5) explicitly
+with `-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`,
+`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`,
+`ClearAllForwardings=yes`, `ForwardAgent=no`, `ForwardX11=no`,
+`PermitLocalCommand=no`, `ServerAliveInterval=15` and
+`ServerAliveCountMax=4`. Supply `ConnectTimeout` once, 8 seconds normally
+or 3 for observation. Only deadline and stdin handling vary by operation.
+Launch transport helpers in their own sessions without a local shell.
+
+Keep the two quoting rules separate.
+
+- OpenSSH passes remote command text through a shell. Use fixed launchers
+  with validated, POSIX-quoted path components. Put arbitrary job data
+  in the framed request. Apply the same rule to `--rsync-path`.
+- [Rsync's `-e` parser](https://download.samba.org/pub/rsync/rsync.1)
+  takes a **single** command string. Single-quote every word of the SSH
+  vector, double each embedded single quote and join with one ASCII space.
+  For instance `a b'c` becomes `'a b''c'`. Backslashes remain literal.
+  Pass the result as the one argument following `-e`. Do not use a POSIX
+  shell joiner here. Let rsync append its destination and server arguments.
+
 ### Shipping and mirror isolation
 
-For a profile, let `B` be the absolute remote home joined with `remote_base`.
-All clients targeting that account and base use queue `B/.queue`. Force
-`BUILDQ_REMOTE=1` and `BUILDQ_STATE=B/.queue` in the executor and descendants.
-An unusable remote queue fails closed with 75. A fallback would allow two
-jobs on the same host. Never occupy a local slot while offloading.
+Let `B` be the remote account home joined with `remote_base`. All clients of
+that account and base share `B/.queue`. Set `BUILDQ_REMOTE=1` and
+`BUILDQ_STATE=B/.queue` in the executor and descendants. An unusable
+remote queue returns 75 without fallback. Offloading never uses a local slot.
 
-1. For Git run `git rev-parse --show-toplevel`, canonicalize the root and
-   preserve the physical cwd relative to it. Require containment or exit 2.
-   In cwd mode the relative cwd is `.`. Include dirty, untracked and
-   ignored working files. Exclude `.git`, `target/`, `node_modules/`,
-   `__pycache__/`, private environment files and key material by default.
-   Tell users that other ignored files can travel. Require explicit excludes
-   for other secrets.
-2. Validate one portable source basename and reject reserved internal names.
-   Resolve extras below the root or its immediate parent, reject escapes,
-   symlink traversals, overlaps and missing explicit sources. Keep the
-   worktree and permitted siblings under a common transfer root. Validate
-   every base and target component, reject absolute paths, traversal and
-   collisions with queue, binaries, lock, staging and source directories.
-   Anchor filesystem operations to private directories with no-follow opens.
-3. Use a stable key consisting of the safe basename plus a deterministic
-   64-bit FNV-1a suffix over the profile name and canonical local root
-   separated by NUL. Check the full identity in a private metadata file
-   under the mirror lock and refuse collisions. Let `M = B/<key>`.
-   `M/.lock`, `M/target`, `M/current/<root-name>` and `M/incoming/<nonce>`
-   have separate lifetimes. Generate a fresh 128-bit transfer nonce.
-4. Run SSH and rsync with argument arrays, no local shell. Use a fixed
-   remote launcher with validated, POSIX-quoted path components. SSH joins
-   remote arguments through a shell, so never splice arbitrary command or
-   environment text into it. Use batch mode, no PTY, strict host verification,
-   connect timeout 8 s, server alive interval 15 s and count 4. Quote each
-   SSH word for rsync's `-e`. Run transport helpers in their own sessions.
-5. In `auto` mode probe OS and architecture, then use checksum rsync to
-   transfer the binary to a private temporary name under `B/.bin`. Validate
-   executable compatibility and protocol version, publish atomically and
-   pin the executable used for this submission across sync and run. Keep
-   a stable `B/.bin/buildq` for status. In `path` mode probe the installed
-   executable without copying. A native binary cannot be assumed portable
-   across OS, CPU or dynamic loader versions. On incompatibility return
-   69 with the PATH-mode remedy. Avoid replacing a running image in place.
-6. Use [rsync](https://download.samba.org/pub/rsync/rsync.1) with archive,
-   relative paths, safe symlinks, no devices/special files, explicit excludes
-   and a terminating `--`. Run from the source parent using `./`-prefixed
-   sources. A fixed `--rsync-path` invokes the same binary's internal
-   `--remote-run receive` mode. It takes an exclusive flock on `M/.lock`
-   before running the receiver, reports contention and holds it through
-   child exit. Keep the rsync protocol on its own stdin/stdout and print
-   diagnostics only to stderr. Reject sender mode, options that can write
-   outside staging and any destination except a new private
-   `M/incoming/<nonce>`. Abort a disconnected transfer without publishing it.
-   Use `--copy-dest` against the previous tree when available for incremental
-   transfer. Never hard-link mutable inputs or use unscoped `--delete`.
-   Only successful transfers get a completion marker outside their tree.
-   Stop on failure with 75. Report the source, destination and elapsed time.
-7. Send a separate run request referencing that exact completed generation.
-   At the remote queue head take **the same** `M/.lock` with cancellable
-   retries. Verify identity and consume the nonce once. Rename the previous
-   `current` aside and the completed generation to `current` on the same
-   filesystem. Recover an interrupted swap under the lock before proceeding,
-   using a persisted intent naming both directories. Delete only obsolete
-   buildq-owned generations. Retain the lock through preparation, cancellation,
-   child reaping and logging. Never hold the short queue guard while waiting
-   for this lock.
+Use a safe worktree basename plus a stable 64-bit FNV-1a suffix over the
+profile name, NUL and canonical local root for the key. Under `M/.lock`,
+where `M = B/<key>`, compare the full identity against private metadata
+and refuse collisions. Generate a fresh random 128-bit nonce per submission.
+Reserve `G = M/generations/<nonce>` by exclusive creation after preflight.
+Never reuse a generation.
 
-A transfer cannot mutate files under a running job. Even two completed
-uploads queued in the opposite order cannot swap their inputs. There is
-temporary storage overhead for pending trees. Clean up abandoned partial
-transfers on error and report unclaimed complete trees against quota.
-Do not evict another queued request's generation. A source edited during
-rsync still requires a resubmission for a consistent source revision.
+```text
+B/.queue/                         remote FIFO and logs
+B/.capacity.lock                  serializes upload budget decisions
+M/.lock                           excludes receiving and execution
+G/lease                           per-generation ownership flock
+G/owner.json                      identity, phase and ticket binding
+G/input/<root-name>/              completed input tree, siblings alongside
+G/out/<cargo_target_dir>/         initially empty final artifacts
+G/build/                          initially empty Cargo intermediates
+```
+
+**Bootstrap.** In `auto` mode probe OS and architecture, create private
+`B/.bin`, checksum-sync the executable to a unique temporary name and
+check loader and protocol compatibility. Publish atomically, pin that
+version through transfer and run and retain `B/.bin/buildq` for status.
+In `path` mode probe the existing executable. Incompatibility returns
+69 with the PATH-mode remedy. Observation never bootstraps anything.
+
+**Reserve before sending sources.** Run `--remote-run reserve` over SSH.
+Supply key, nonce, policy and a conservative upload estimate from the local
+source walk, including extras, directory entries and allocation rounding.
+Under the worktree and base capacity locks, reclaim eligible abandoned
+uploads, then measure ordinary-user free space on the staging filesystem
+and allocated usage across B. Include outstanding reservations exactly
+once in projections. For each enabled gate refuse with 75 if projected free
+space falls below `min_free_gb`, projected base use exceeds `max_base_gb`,
+or measurement fails. No generation payload or receiver may start before
+success. Store an expiring reservation with the projected bytes. Issue two
+independent single-use tokens in the reservation response, one for receipt
+and one valid only after successful publication for claiming the job.
+Release the locks before replying.
+
+**Receive.** Run [rsync](https://download.samba.org/pub/rsync/rsync.1)
+from the source parent using `./`-prefixed relative sources, the compiled
+filters, `--checksum --archive --relative --safe-links --no-devices
+--no-specials` and a terminating `--` before operands. Require a new, empty
+`G/partial`. Forbid `--copy-dest`, link/compare bases, in-place updates,
+timestamp-only reuse and shared hard links. No previous tree is a source
+of data, even when size and mtime match.
+
+The fixed `--rsync-path` invokes `--remote-run receive` with the validated
+hexadecimal receipt token. Reject sender mode, out-of-tree writes and any
+other destination. Acquire `M/.lock` and `B/.capacity.lock` interruptibly.
+Take the generation lease without waiting, validate reservation, owner,
+token, expiry and receiver argv, then consume the token. Recheck capacity
+including this reservation once, then start the receiver.
+Keep both locks and the lease through transfer and verification,
+so concurrent uploads cannot both spend the same space. Report contention
+on stderr. Preserve stdin/stdout for rsync's protocol. Record receiver
+identity before allowing writes. Require successful receiver exit and rsync
+transfer verification, then remeasure actual usage, retire the reservation
+and rename `partial` to `input` within G. Publish `ready` atomically last.
+The client submits only after local rsync also succeeds. Disconnect,
+verification failure or excess usage aborts the transfer with 75.
+Report source, destination and elapsed time. A source concurrently edited
+during the copy still requires a new submission for a coherent revision.
+
+**Execute by identity.** The run request claims the exact ready generation
+once under its lease and consumes the claim token. Bind the generation
+to the full ticket filename before releasing the queue guard. Carry the
+lease across supervisor handoff like the ticket.
+At the head reacquire `M/.lock` interruptibly outside the queue guard.
+Verify the generation, phase and ticket binding before preparation.
+Run directly in this generation. There is no shared `current` path or tree
+swap. The synchronizer never modifies a published tree. Only its own job
+can write there. Keep the worktree lock through preparation, execution,
+bounded draining, reaping and logging. A new transfer waits for this lock.
+Queue order can differ from transfer order without changing any job's inputs.
+The trade-off is a full source transfer and a cold project build per request.
+
+### Generation ownership and cleanup
+
+Keep a private, atomically updated owner record outside transferred files.
+It names the UID, worktree, nonce, phase, reservation bytes, last transition,
+lease holder PID and start time, receiver identity, job PGID and bound
+ticket as each becomes available. A receiver or claimant holds the generation lease continuously
+during its phase. Claim with a nonblocking exclusive lease and revalidate
+metadata after acquisition. A second claim or expired token fails closed.
+A live claimant retains its lease while waiting in the queue, even for days.
+
+- On transfer failure stop and reap the receiver group before deleting
+  partial data. On cancellation or completion persist the result, mark
+  the generation terminal, then release ownership. Reclaim only that
+  generation's inputs and outputs. Never delete queue logs or the mirror.
+- Sweep the worktree on the next reservation and after completion, without
+  a daemon. Also check other worktrees in B one at a time before a quota
+  refusal, releasing this worktree's locks first and rechecking capacity
+  afterwards. Expire unclaimed reservations and ready uploads after one hour.
+  Interrupted receiving, claimed and running phases require positive evidence
+  that their owners have gone. Age alone never authorizes removal.
+- Under `M/.lock`, skip a busy generation lease immediately. For a free
+  lease revalidate ownership, phase, nonce, receiver and supervisor
+  PID/start times, any recorded child group and the exact ticket flock.
+  Skip active, queued, recently ready, foreign, malformed or ambiguous
+  entries. A crash during publication leaves an incomplete generation
+  ineligible for execution. After proving
+  abandonment, rename the owned directory to a private trash name, reconcile
+  its reservation under the capacity lock and remove by descriptor-relative
+  traversal without following symlinks. Retry interrupted cleanup later.
+  Count retained bytes toward quota and report unreclaimable space.
+
+Acquire the worktree lock before the base capacity lock. Never wait for
+another generation's lease or hold the queue guard during unrelated lock
+acquisition. A long-lived generation lease is an ownership token and stays
+held across interruptible waits. Capacity checks govern admission. Concurrent
+builds or unrelated writers can still consume free space.
 
 ### Internal run protocol and disconnects
 
 The remote side is the same binary. `--remote-run` is an internal,
-version-checked entrypoint. Probe, receive and run have distinct parsers.
+version-checked entrypoint. Probe, reserve, receive and run have distinct parsers.
 Reject malformed requests before queueing. A run starts one non-PTY SSH
 process with a **private stdin pipe**. The submitter owns its only write
 end. All copies are CLOEXEC.
 
 - Send one four-byte big-endian length followed by a bounded UTF-8 JSON
-  request (maximum 16 MiB) with version, validated base/key/nonce, relative
-  cwd, argv, allowlisted environment and effective resource/Cargo settings.
+  request (maximum 16 MiB) with version, validated base/key/nonce, the
+  generation claim token from the reservation, relative cwd components,
+  argv, allowlisted environment and effective resource/Cargo settings.
   Unix byte strings use byte arrays. Reject NUL, bad lengths, unknown versions,
   invalid paths or keys and empty commands. Never send the whole environment.
   Keep the pipe open after the frame. The remote ticket records the intended
-  mirror cwd even before promotion.
+  generation cwd.
 - Reserve SSH stdin for control in run mode. Watch EOF, HUP and read errors
   in the same poll loop while queued, acquiring locks, waiting for memory,
   preparing and executing. Transfer the read end to the detached supervisor
   at handoff. Give the actual remote command and prepare helpers null stdin.
   A dropped submitter also closes this pipe. Treat EOF as TERM, cancel
-  waiting work or terminate the current process group, release the mirror
-  and persist a single end record. No nested queue or SSH reader thread.
+  waiting work or terminate the current process group, then release the
+  mirror after persisting a single end record. No nested queue or SSH reader thread.
 - Multiplex remote stdout, stderr, diagnostics and one final exit byte on
   SSH stdout as frames (kind byte, big-endian u32 length, payload up to
   64 KiB). Protocol v1 assigns kinds 1–4 respectively. Hand off the sole
-  frame writer with the ticket. Keep SSH's own stderr separate. Drain both child streams while
-  watching signals. Bound buffers and use pollable backpressure so a stalled
-  reader cannot prevent cancellation. Drop broken output sinks and keep
-  reaping/logging. The remote wrapper exits 0 after sending the final
-  frame. Thus a genuine command exit 255 survives [SSH's error convention](https://man.openbsd.org/ssh.1#EXIT_STATUS).
-  Reject truncated, duplicate or invalid results. An unconfirmed result,
-  signal loss or SSH failure returns 75 with an uncertain-outcome warning.
-  Never replay automatically.
+  frame writer with the ticket. Keep SSH's own stderr separate. Drain both
+  child streams with bounded buffers and nonblocking I/O while watching
+  signals, deadlines and transport errors. Drop broken sinks and keep reaping.
+- **Bound the output tail.** After leader exit and required process-group
+  shutdown, reap the leader and drain remaining capture pipes for at most
+  **500 ms** on a monotonic clock. Normal completion starts the timer on
+  leader exit. Cancellation first completes the five-second group escalation.
+  EOF ends draining early. Neither incoming bytes nor blocked downstream
+  writes reset the timer. At expiry close both read ends even if an escaped
+  descendant still holds a writer. Flag truncated output in the end record
+  as `output_truncated: true` and warn when possible. Apply the same bound
+  to captured prepare helpers. End logging and lock release never wait on
+  a pipe or SSH consumer.
+- Make one bounded final flush (at most 500 ms) after recording the result
+  and releasing locks. Preserve complete frame boundaries. On an unfinished
+  frame or blocked transport close the connection without claiming success.
+  Otherwise send the final result and exit the remote wrapper with 0.
+  This preserves a genuine command exit 255 under
+  [SSH's error convention](https://man.openbsd.org/ssh.1#EXIT_STATUS).
+  Invalid, duplicate or missing results and transport failure return 75
+  with an uncertain-outcome warning. Never replay automatically.
 - Local INT, TERM or HUP closes the SSH writer first. Allow up to 10 s for
   remote cleanup before killing and reaping the local SSH group. Return
   128 plus the local signal even when the remote sees TERM. During upload,
@@ -795,22 +930,45 @@ end. All copies are CLOEXEC.
 
 ### Remote preparation at the head
 
-1. After promotion enter `M/current/<root-name>/<relative-cwd>` and set
-   `CARGO_TARGET_DIR` under M. Use the remote account's Cargo bin directory
-   ahead of PATH. Apply profile jobs, nice and forwarded variables. Respect
-   a checked-in `rust-toolchain.toml` or `rust-toolchain`. Without a pin,
-   prefer the submitter's detected release via `RUSTUP_TOOLCHAIN` when
-   rustup is available. Default `CARGO_TERM_COLOR=always` only for a
-   terminal with no explicit value.
-2. Apply the remote disk floor to the effective target, and to the mirror
-   filesystem if different. Measure allocated bytes across B including
-   all targets and pending transfers with portable
+1. **Enter by descriptor.** Starting from the trusted remote home FD,
+   validate the base, key, generation, `input`, root name and each final
+   relative cwd component. Reject absolute paths, empty segments, NUL,
+   `.` and `..` (the root cwd has zero components). For **each** component
+   call [`openat`](https://man7.org/linux/man-pages/man2/open.2.html)
+   on the previous FD with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY`.
+   Check type, ownership and the expected generation identity with `fstat`.
+   A single no-follow open of a multi-component string protects only its last
+   component. Use `fchdir` on the final pinned FD before tools or jobs start.
+   Never reopen a reconstructed pathname. Refuse symlinks at any depth,
+   changed identity or failed traversal before execution. Use the same
+   walk plus `mkdirat` for private output roots.
+2. **Isolate Cargo artifacts.** Resolve the profile's `cargo_target_dir`
+   only beneath fresh `G/out`. Keep [both Cargo directories](https://doc.rust-lang.org/cargo/reference/build-cache.html)
+   generation-specific. Set `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`
+   to that new target and `CARGO_BUILD_BUILD_DIR` to fresh `G/build` before
+   any Cargo subprocess. Older Cargo defaults its intermediates to the
+   isolated target. Never seed these directories from another generation.
+   Reserve those variables against forwarding. Reject explicit remote Cargo
+   `--target-dir`, `--artifact-dir` or `--config` overrides (including
+   attached forms) that could redirect outputs. Apply these rules to
+   recognized shell invocations as well. Shared dependency downloads are
+   allowed. Arbitrary programs that deliberately redirect their own caches
+   are outside the managed Cargo guarantee.
+3. Add the remote account's Cargo bin directory ahead of PATH. Apply profile
+   jobs, nice and forwarded variables. Respect a checked-in
+   `rust-toolchain.toml` or `rust-toolchain`. Without a pin, prefer the
+   submitter's detected release via `RUSTUP_TOOLCHAIN` when rustup is
+   available. Default `CARGO_TERM_COLOR=always` only for a terminal with
+   no explicit value.
+4. Repeat the disk and quota checks on the actual input, build and target
+   filesystems at admission and after fetch. For both preflight and runtime
+   measure allocated bytes across B including pending generations with
    [`du -skx`](https://man7.org/linux/man-pages/man1/du.1.html) under
-   `LC_ALL=C`, multiplying the first field by 1024. Refuse **above** the
-   limit or on failed required measurements with 75. Report observed
-   usage, budget and cleanup options. Recheck after fetch. This is an
-   admission check. A filesystem quota would require separate enforcement.
-3. On Linux parse exactly [`MemAvailable:` in `/proc/meminfo`](https://docs.kernel.org/filesystems/proc.html#meminfo).
+   `LC_ALL=C`, multiplying the first field by 1024. Restrict managed
+   storage to that filesystem for single-filesystem accounting. A failed
+   required measurement or breached gate yields 75. Report usage, budget
+   and cleanup options.
+5. On Linux parse exactly [`MemAvailable:` in `/proc/meminfo`](https://docs.kernel.org/filesystems/proc.html#meminfo).
    Require a nonnegative integer in kB and multiply by 1024 with overflow
    checks. This estimates memory usable without swapping and can overstate
    a container's allowance. On macOS use `host_statistics64(HOST_VM_INFO64)`
@@ -819,7 +977,7 @@ end. All copies are CLOEXEC.
    Missing or malformed required data yields 75. Below the floor, retain
    the head, wait interruptibly, sample every 15 s and report initially
    and every 300 s. Equality admits. Recheck disk after this wait.
-4. For Cargo jobs verify `cargo` and `rustc --version` in the mirror.
+6. For Cargo jobs verify `cargo` and `rustc --version` in the generation.
    Missing toolchains and confirmed unavailable required dependencies give
    69. If enabled, run [`cargo fetch -q`](https://doc.rust-lang.org/cargo/commands/cargo-fetch.html)
    with null stdin. Respect explicit offline/frozen constraints. Warn on
@@ -830,7 +988,7 @@ end. All copies are CLOEXEC.
    Preserve actual compiler and test exits. Non-Cargo jobs need no Rust
    installation. Machine-specific package lists, synthetic pkg-config
    stubs and forced linker overrides are outside the generic executor.
-5. Use the same process-group cancellation for preparatory subprocesses.
+7. Use the same process-group cancellation for preparatory subprocesses.
    Print the effective cwd, toolchain if relevant, nice, jobs and measured
    budgets to stderr. Spawn through the common supervisor. All remote
    tickets and completion records live in the remote lane.
@@ -840,10 +998,8 @@ end. All copies are CLOEXEC.
 A plain status probes each configured profile in name order after releasing
 all local guards. Run only the already installed binary with remote state
 and marker set, using `status --local --json` for its main queue. No install,
-sync, mkdir or writable probe. With [OpenSSH configuration](https://man.openbsd.org/ssh_config.5)
-use `-F none`, batch mode, strict host checking, `UpdateHostKeys=no`,
-`ControlPath=none`, no forwarding or local commands, null stdin and one
-3-second connect timeout. Enforce an 8-second overall probe deadline,
+sync, mkdir or writable probe. Apply the [shared SSH policy](#one-ssh-policy)
+with null stdin, the 3-second connect timeout and an 8-second overall deadline,
 killing and reaping overdue clients. Limit captured bytes and concurrent
 probes. Distinguish unavailable, never installed, unreadable and timeout
 in text and JSON. Never substitute a local queue or let warnings corrupt
@@ -906,10 +1062,10 @@ failures.
   unintended environment disclosure, quoting, pinned tools, auto/PATH
   modes, missing tools (69), sync failure (75) and a child exit 255.
 - Integrate real local rsync against that transport. Compare dirty trees,
-  ignored assets, excludes, sibling paths, cwd mode, deleted inputs and
-  same-basename repositories. Pause a job in the mirror and prove a second
-  transfer cannot mutate it. Queue two generations in reverse order.
-  Interrupt promotion at each rename and check recovery and lock release.
+  ignored assets, exclusions, sibling paths, cwd mode, deleted inputs and
+  same-basename repositories. Pause a job and prove a second transfer
+  cannot modify it. Stop a lock holder and interrupt clients during reserve,
+  receive and execution. Verify lock release and no replay.
 - Inject free space, total usage and memory just below, at and above limits.
   Simulate malformed probes and advance a fake clock through 15 and 300 s.
   Verify no build starts before admission. Test fetch warnings, missing
@@ -919,6 +1075,67 @@ failures.
   SSH, oversized frames and loss after child exit. Assert bounded shutdown,
   no replay, valid remote logs for admitted tickets and no leaked locks.
   Prove status never installs or syncs and times out independently.
+
+#### Freshness and exclusion regressions
+
+**Compiled output.** With real rsync, Cargo and a dependency-free binary
+crate, upload generation A whose main prints
+`A`. Change that byte to `B`, restore the original mtime to nanosecond
+precision and verify identical length and timestamps before uploading B.
+Use a different worktree as a gated head. Submit **B then A**, release the
+head, build offline in each generation and execute each resulting binary.
+Require stdout `B` then `A`, distinct cwd, target and intermediate paths,
+and no prior fingerprints in either output tree. Repeat A then B and with
+a custom target and a shared build-directory setting in project config.
+Test that explicit attempts to override the output roots fail before
+launch. A successful compiler exit or file comparison alone cannot pass.
+
+**Exclusion invariant.** Populate every mandatory pattern, including nested
+matches, a sibling extra, a worktree `.git` file and directory variants,
+plus a user exclusion and allowed controls. For every permitted repository
+overlay the merged argv must retain the exact mandatory and user rule
+prefix. Its only possible additions are single negative filter arguments.
+Check this property on generated valid overlays, including empty lists,
+duplicates, globs, spaces and different orders. With real rsync inspect
+the received trees and assert that the transferred path set is always a
+subset of the baseline without the overlay. No protected file may arrive.
+Require allowed controls to arrive whenever no configured rule matches them.
+
+Test `!`, leading `+`, `-`, `H`, `S`, `P`, `R`, dot/colon merges,
+`merge`, `dir-merge`, LF, CR and NUL in both user and trusted repository
+inputs. Expect 2 and zero transport calls. An untrusted overlay, even one
+containing invalid TOML, must never be parsed or affect the plan. Reject
+extras resolving inside a protected ancestor.
+
+A Linux design probe used local rsync and fresh Cargo output roots to
+compile the equal-mtime pair in reverse order. The binaries printed B
+then A. Four filter combinations retained the mandatory exclusions, and
+a recording transport preserved spaces, both quotes and a backslash.
+These are component checks. The full CLI and generated overlay tests are
+release requirements.
+
+#### Transport and recovery regressions
+
+- Compare SSH argv across probe, reserve, receive, execution, cleanup and
+  status after normalizing only deadlines, destination suffix and operation.
+  Put a recording executable behind real rsync `-e` and round-trip spaces,
+  apostrophes, double quotes and backslashes exactly. Check that no implicit
+  config, host-key write, forwarding, proxy or local command can be enabled.
+- Refuse a projected disk or quota breach before the first payload byte.
+  Exercise two competing reservations, expiry, partial upload, lost receiver,
+  disconnect after publication and refusal after a capacity change. Sweep
+  with a fake clock. Verify reclamation of abandoned private generations,
+  retention of a queued generation past expiry and no deletion of live,
+  foreign or ambiguous entries. Race a claim against a sweep.
+- Replace each directory in the requested cwd in turn with a symlink,
+  including an intermediate component. Swap a directory after opening it.
+  Assert rejection or execution in the pinned original directory, never in
+  the replacement. No toolchain probe or command may enter an escaped path.
+- Have a leader exit while a descendant in a new session keeps both
+  output pipes open, first silent and then continuously writing. Verify
+  pipe closure at 500 ms with scheduling tolerance, truncation reporting,
+  one log, ticket release and acquisition of the mirror by the next job. Repeat with a blocked SSH sink and after TERM escalation. Clean up
+  the detached fixture explicitly.
 
 ### Startup benchmark
 
