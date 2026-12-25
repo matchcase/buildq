@@ -631,6 +631,8 @@ esac
     });
 }
 
+// APFS rejects non-UTF-8 path components with EILSEQ before buildq runs.
+#[cfg(target_os = "linux")]
 #[test]
 fn invalid_relative_cwd_never_contacts_host() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -991,9 +993,9 @@ sys.exit(int(sys.argv[1]))
 
 #[test]
 fn competing_writer_saturating_stderr_cannot_hold_up_completion() {
-    use std::os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+    use std::{
+        io::Write,
+        os::{fd::OwnedFd, unix::net::UnixStream},
     };
     let f = fixture();
     let (_reader, writer) = UnixStream::pair().unwrap();
@@ -1007,28 +1009,20 @@ exit 23"#;
         .spawn()
         .unwrap();
     f.wait("home/started");
-    // Fill the shared stream without changing the blocking mode seen by
-    // the client. Keep its peer open, but never read from it.
-    let buf = [0u8; 4096];
-    loop {
-        // MSG_DONTWAIT applies only to this send on the live socket.
-        let n = unsafe {
-            libc::send(
-                writer.as_raw_fd(),
-                buf.as_ptr().cast(),
-                buf.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if n < 0 {
-            assert_eq!(
-                std::io::Error::last_os_error().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            break;
+    // Fill the shared stream while the remote job is paused, then restore
+    // blocking mode before releasing it. Darwin's AF_UNIX send() ignores
+    // MSG_DONTWAIT once the buffer is full.
+    writer.set_nonblocking(true).unwrap();
+    for chunk in [&[0u8; 4096][..], &[0u8; 64][..], &[0u8; 1][..]] {
+        loop {
+            match (&writer).write(chunk) {
+                Ok(n) => assert!(n > 0),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
         }
-        assert!(n > 0);
     }
+    writer.set_nonblocking(false).unwrap();
     let start = Instant::now();
     f.write("home/release", "");
     until(|| c.try_wait().unwrap().is_some());
