@@ -14,8 +14,8 @@ created = "2026-12-26"
 agent = "antigravity"
 
 [commands]
-build = "cargo build --release"
-test = "cargo test"
+build = "cargo build --release --locked"
+test = "cargo test --locked --all-targets"
 install = "cargo install --path . --locked --force"
 update_deps = "cargo update"
 
