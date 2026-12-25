@@ -24,8 +24,8 @@ buildq wait .
 buildq --remote gpu-host -- cargo test --lib
 ```
 
-The compatibility reference is the 893-line Python CLI. Preserve its local
-protocol in both directions during rollout. Named lanes, structured queries,
+The compatibility reference is the 893-line Python CLI. Both versions can
+share canonical tickets. Use Rust for cancellation throughout the rollout. Named lanes, structured queries,
 log browsing and profile-driven offloading ship together in v0.1. All
 machine-specific remote policy moves into user configuration.
 
@@ -145,6 +145,22 @@ buildq logs [--last N] [--json] [--lane <name>]
   build alone use `buildq -- timeout 60 command`. An outer timeout includes
   queue time. Never treat closed diagnostic pipes as a reason to lose a log.
 
+### Migration from Python
+
+Two intentional behavior changes affect existing local callers.
+
+1. **Parser.** Python can try an unknown leading option as a program, ignore
+   surplus `wait` or `cancel` operands and treat `wait --help` as a selector.
+   Rust rejects unknown leading options and surplus operands with 2 before
+   touching state or signalling. `wait --help` prints help and exits 0.
+   Use `buildq -- -program` for a dash-prefixed executable and pass one
+   selector per invocation. Use `wait ./--help` for a directory of that name.
+2. **Missing relative target.** With `CARGO_TARGET_DIR=missing/target` and
+   neither component present, Python can walk to the empty string and skip
+   the space check. Rust first anchors the path at the original cwd, then
+   checks the nearest existing ancestor, including cwd itself. A low disk
+   can therefore produce 75 where Python ran. No directory is created.
+
 ### Cargo mistakes to catch before any side effects
 
 For a direct executable whose basename is `cargo`, skip `+`-prefixed words
@@ -228,14 +244,26 @@ and the [unavailable and temporary failure codes](https://man.freebsd.org/cgi/ma
 
 ## Queue protocol
 
-Use stable [`File::lock` and `File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html#method.lock).
-Their current Unix implementation uses BSD `flock` with `LOCK_EX` and
-`LOCK_EX | LOCK_NB`, respectively. This is an advisory whole-file protocol
-on local Unix filesystems. POSIX `fcntl` record locks have
-different ownership semantics. [Linux](https://man7.org/linux/man-pages/man2/flock.2.html)
-and [Darwin](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)
+Use stable [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)
+for exclusive BSD `flock(LOCK_EX | LOCK_NB)` on local Unix filesystems.
+POSIX `fcntl` record locks have different ownership semantics.
+[Linux](https://man7.org/linux/man-pages/man2/flock.2.html) and
+[Darwin](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)
 share a lock across duplicated or inherited descriptors. Close the last copy
 to release it. Explicit unlock on any copy can release it prematurely.
+
+**Interruptible acquisition.** Never use blocking `File::lock()` on a
+cancellable path. The signal handlers use `SA_RESTART` and a blocked
+[`flock` can restart](https://man7.org/linux/man-pages/man7/signal.7.html).
+For every `queue.lock` acquisition, including status and handoff, and for
+remote worktree, upload and capacity locks, check pending cancellation,
+try once, and on `WouldBlock` poll signal and control FDs until the next
+retry (at most 50 ms). Watch disconnects and deadlines throughout. On
+EINTR return to event handling. Propagate other errors. Check cancellation
+again immediately on success before mutating anything. Release partial
+lock sets before waiting. Never mask cancellation across a retry loop.
+A stopped holder keeps ownership. A cancelled waiter can log and close its
+own ticket without reacquiring the guard.
 
 The std mapping and exclusive locking of read-only opens are platform
 dependent. Require an interoperability test on every supported OS/toolchain.
@@ -277,47 +305,63 @@ arrays for affected values. Terminal displays escape control bytes.
 
 ### Admission and recovery
 
-1. Take the lane's `queue.lock` exclusively. Use blocking `lock()` for a
-   short snapshot, interruptible `try_lock()` retries for cancellable waits.
-   Sort ticket names bytewise. The guard serializes publication, inspection,
-   marker append and reaping. FIFO is defined by successful publication,
-   independent of kernel lock wake order.
-2. **Open each ticket afresh** and call `try_lock()` once. Never probe with
-   the owner's descriptor or its clone. Success means abandoned, even if
-   its old PID exists. A mutating scan unlinks it under the guard after
-   verifying the inode. Read-only scans simply close and skip it.
-   `TryLockError::WouldBlock` means live. Any other error is a diagnostic,
-   never evidence of death. A locked malformed record blocks admission and
-   appears as an error in status. A partial unlocked ticket is recoverable.
-3. Check positive PIDs with [`kill(pid, 0)`](https://man7.org/linux/man-pages/man2/kill.2.html).
-   EPERM means possibly alive and ESRCH means the submitter is gone. Compare
-   process start identity where available. A missing or reused PID **cannot**
-   invalidate a held flock. The detached worker may own it. Distinguish
-   submitter health from job state.
-4. If the live head has the running line and its exact filename matches
-   `BUILDQ_ACTIVE_JOB`, release guard and scan handles, restore ordinary
-   signal state and call `execvp` directly. No second ticket, disk check,
-   session or end record. A stale token or a different lane queues normally.
-5. Otherwise use one plus the largest live numeric prefix, or **1** when
-   empty. Check overflow. Generate 16 random bytes as lowercase hex and
-   create `<20-digit-seq>-<rand>.job` exclusively, retrying collisions.
-   Take its exclusive lock and write and flush line one before releasing
-   the guard. Keep that same open file description throughout ownership.
-   A crash anywhere here leaves either no entry or an unlocked entry.
-6. If behind, report the number ahead, head command (first 100 characters)
-   and directory. On a local main wait also suggest `--light`. Scan immediately
-   and then every 250 ms outside the guard, waking earlier on signals. Only
-   the first live ticket can advance. At the head hand ownership to the
-   supervisor, which verifies the head under the guard, appends and flushes
-   the marker and updates mtime. Record `started` here, before disk and
-   preparation. Announce elapsed queue time after a wait.
-7. Release the guard before output, sleep, preparation, execution or log
-   I/O. Keep the ticket locked through recording the result. Close it on
-   completion. Subsequent mutating scans reap it, exactly as for a crash.
-   No timeouts on live tickets. A stopped owner still holds its place.
+**One validated live set.** Take the permanent lane guard exclusively by
+the interruptible procedure above. Scan *every* `*.job`, including names
+that fail validation. Open each ticket afresh and try its lock once. Never
+probe an owner's duplicate. Success means abandoned, even if its PID exists.
+A mutating scan may unlink the same verified inode under the guard. Read-only
+scans close and skip it. `WouldBlock` means live. Unreadable files or other
+lock errors make the scan incomplete and block admission.
 
-No backoff can change FIFO. Scans cost O(n log n) for n entries and use
-one probe descriptor at a time. Idle queues have no polling process.
+Before enqueue, nested bypass, selection of the head and **again before
+promotion** under the guard, enforce all of these conditions at runtime.
+
+- Each live basename is `<20-digit-seq>-<rand>.job` with exactly 20 ASCII
+  decimal digits, a positive sequence and a nonempty suffix. Accept existing
+  Python random suffixes. Parse the entire prefix with checked arithmetic
+  (u128), reject duplicate sequences and forbid wrap or a 21st digit.
+  Sort by sequence. Fixed width and uniqueness make this identical to the
+  reference's bytewise filename order.
+- Every live record must parse and have either no second line or exactly
+  `running\n`. At most one may be running, and **only the first live
+  ticket may be running**. Reject a running non-head even if the head waits.
+- A noncanonical live ticket, ambiguous order, bad record or invariant
+  violation fails closed with 1 and identifies the offending name and lane.
+  Never guess order from time, PID or a partial prefix. Do not enqueue,
+  bypass, append a marker, launch, delete a locked ticket or fall back.
+  An already queued submitter that must abort logs a prelaunch error and
+  relinquishes only its own lock. Existing workers retain ownership.
+  Unlocked debris is recoverable regardless of its spelling.
+
+**Admission sequence.** FIFO follows publication under the guard, independent
+of kernel wake order. Check positive PIDs with
+[`kill(pid, 0)`](https://man7.org/linux/man-pages/man2/kill.2.html).
+EPERM is inconclusive, ESRCH indicates disappearance. Compare start identity
+where available. A dead or reused submitter PID never invalidates a held flock.
+
+1. If the validated running head's exact filename matches
+   `BUILDQ_ACTIVE_JOB`, release all guard and scan handles, restore signal
+   state and use the [direct exec path](#executing-a-command). No second
+   ticket, session, disk check or end record. A stale token queues normally.
+2. Otherwise allocate one plus the largest live prefix, or **1** when empty.
+   Generate 16 random bytes as lowercase hex, create the ticket exclusively,
+   retry collisions, lock the new inode and flush line one before releasing
+   the guard. Keep this open file description throughout ownership.
+3. If behind, report the count ahead, head command (first 100 characters)
+   and directory. Suggest `--light` for a local main wait. Rescan immediately
+   and every 250 ms with sleep outside the guard, waking earlier on signals.
+   Hand off only when this exact ticket is the waiting head.
+4. The supervisor reacquires the guard and rebuilds the validated live set.
+   Require the same head filename **and inode**, zero runners and no pending
+   cancellation. Publish supervisor identity, append and flush the marker,
+   and update mtime in that critical section. Record `started` before disk
+   and preparation. Announce elapsed wait after releasing the guard.
+5. Release the guard before output, preparation, execution or log I/O.
+   Hold the ticket through recording the result, then close it. Subsequent
+   mutating scans reap it as for a crash. Never expire a held ticket.
+
+Scans cost O(n log n) for n entries with one probe descriptor at a time.
+Idle queues have no polling process.
 
 ### Inspection and control
 
@@ -330,6 +374,13 @@ siblings in lexical order that contain a queue guard. Report discovery
 failures. Each lane is a separate snapshot. Never scan fallback roots.
 `--local` skips config and all network work. Otherwise probe configured
 remote queues once unless `BUILDQ_REMOTE` is set.
+
+Read-only reporting tolerates invalid ordering. Show **all live tickets**,
+including unpadded and nonnumeric names, in deterministic filename order.
+Label the lane unsafe for admission, show the raw filename and reason,
+and include per-ticket `ordering_error` and lane `admission_error` in JSON.
+Use null for an unparseable numeric ID. Keep readable rows and counts
+visible even when order is invalid. Never repair or promote from status.
 
 ```text
 queue: <state> (main lane)
@@ -371,23 +422,37 @@ and directory on stderr. A match without a PID gets a warning. Return 0 on
 delivery or a concurrent disappearance, 1 for no match. Return after
 requesting termination without waiting for completion.
 
-For new tickets publish a per-ticket `<stem>.cancel` request (0600,
-exclusive create, idempotent) under the guard after rechecking the live
-inode. Both waiting submitter and detached supervisor check it at handoff,
-before spawning and at intervals of at most 250 ms while active. Consume
-the request once as SIGTERM. Mutating scans also remove orphaned requests
-whose matching ticket was reaped by an older client. This reaches a build whose original
-submitter has died, without signalling a recycled PID. External signals to
-the submitter still work.
+**Mixed-version boundary.** Legacy Python `buildq cancel` blindly sends
+SIGTERM to the recorded submitter PID. Once the submitter dies a different
+process may own that number while the supervisor still holds the ticket.
+Mixed-version cancellation safety requires **Rust cancel**. Python
+cancellation is outside this guarantee, including against new tickets.
 
-For legacy owners recheck the ticket, same UID, PID > 1, liveness and
-process identity before sending SIGTERM. Use Linux
-[`pidfd_send_signal`](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
-after opening the pidfd and checking [start ticks](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
-or Darwin `proc_pidinfo` start time and a final PID check. Reject a process
-born after publication, unrelated executable or ambiguous identity. Warn
-and skip if unverifiable. A legacy PID alone cannot prove ownership, and
-a final plain `kill` on systems without pidfds retains a small reuse race.
+- For Rust tickets keep the submitter PID for display and selection.
+  Store the running supervisor's PID, OS process start time, ticket name,
+  device and inode in a 0600 `<stem>.owner` sidecar, published atomically
+  before the marker under the guard. Retain the two-line ticket format.
+  Recheck the live inode, UID and owner identity, including supervisor PID
+  and start time for a running ticket. Compare the submitter's start time
+  for a waiting ticket. Handle the handoff window using the ticket identity
+  even if the old submitter has exited.
+- Deliver only a ticket-scoped `<stem>.cancel` request (0600, exclusive
+  create, idempotent, bound to that ticket), never a raw PID signal for
+  Rust tickets. If process data is unavailable or contradictory, warn and
+  rely only on the verified live ticket and this request. The owner checks
+  it at handoff, before spawn and at least every 250 ms while active, treating
+  it once as SIGTERM. Reap orphaned sidecars under the guard after the ticket
+  disappears. External signals to a live submitter still relay normally.
+- A legacy owner cannot read the request. On Linux pin a candidate PID > 1
+  with a pidfd, then verify UID, executable, [process start time](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html),
+  ticket inode and role. Require proof of the waiting submitter's open
+  ticket or of the running supervisor holding that ticket and its relationship
+  to the original submitter. Recheck identity and liveness under the guard
+  before [`pidfd_send_signal`](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
+  Reject checks based only on PID existence or wall-clock age. If no
+  race-safe target can be proven, including on platforms without a stable
+  process handle, report the skipped legacy cancellation and return 1.
+  Never guess a supervisor PID or fall back to a recycled number.
 
 ## Supervision, refusal and completion
 
@@ -398,14 +463,41 @@ shell -> submitter (ticket PID, waits and relays)
                            -> workers in the command's group
 ```
 
+### Executing a command
+
+Use one explicit [`execve` candidate loop](https://github.com/python/cpython/blob/3.14/Modules/_posixsubprocess.c)
+for normal, remote and nested execution. If argv[0] contains a slash, try
+that path only. Otherwise split the effective PATH on colons, preserving
+empty entries as cwd. For an unset PATH use the platform Python default
+(`os.defpath`). Preserve argv[0], argv bytes and the effective environment.
+Try execution directly without a separate access check. Never use libc
+[`execvp`](https://man7.org/linux/man-pages/man3/exec.3.html) or a launcher
+that can silently invoke `/bin/sh` on ENOEXEC.
+
+Prepare candidate paths, argv and envp before fork. For supervised jobs use
+a small async-signal-safe fork/exec shim with an errno pipe whose writer is
+CLOEXEC. On failure write the selected errno and `_exit`, then let the
+supervisor reap, diagnose and log. Nested bypass executes in place. On
+exhaustion preserve the first error other than ENOENT or ENOTDIR, otherwise
+the final errno, matching CPython. The wrapper maps EACCES/EPERM to 126,
+ENOENT to 127 and other errors including ENOEXEC and final ENOTDIR to 1.
+A later successful candidate wins. An executable text file without a
+shebang never implicitly runs as shell input.
+
 ### Handoff and signal handling
 
 Install SIGINT, SIGTERM and SIGHUP handling before enqueue. Use `signal-hook`'s
 `SignalDelivery::with_pipe` over a Unix stream pair with `SignalOnly` and
 poll its read end alongside SIGCHLD notifications, control pipes and
 monotonic deadlines. Restore normal SIGCHLD reaping if initially ignored.
-Drain pending bits and retry interrupted syscalls. No allocation, printing,
-filesystem mutation or waiting inside handlers.
+Treat [pending signals](https://docs.rs/signal-hook/0.3.18/signal_hook/iterator/struct.SignalsInfo.html#method.pending)
+as an unordered, coalesced set. Drain before child-exit decisions and
+after EINTR. Process each distinct cancellation in fixed priority order
+**SIGINT > SIGTERM > SIGHUP**. Across all batches before finalization,
+the highest priority observed determines `128+sig`. Forward each observed
+kind while the group is active. Treat a cancellation marker or remote EOF
+as SIGTERM. The first cancellation starts the grace period once.
+No allocation, printing, filesystem mutation or waiting inside handlers.
 
 - While waiting, a signal stops submission. Print signal number, elapsed
   wait and the first 120 characters of the quoted command, explicitly
@@ -447,8 +539,7 @@ filesystem mutation or waiting inside handlers.
   events immediately after. On INT, TERM or HUP send the same signal with
   [`killpg`](https://man7.org/linux/man-pages/man3/killpg.3.html) to the
   confirmed group (> 1). Forward further signals without extending the first
-  **five-second** monotonic deadline. Record the last delivered cancellation
-  signal as in the reference. Continue escalation even if the leader exits
+  **five-second** monotonic deadline. Continue escalation even if the leader exits
   while a grandchild ignores TERM. At the deadline send SIGKILL to remaining
   group members and reap the leader. Ignore ESRCH, surface permission errors.
 - Observe exit via `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)` before
@@ -500,6 +591,7 @@ record.
 | Outcome | Point of completion |
 | --- | --- |
 | `cancelled-waiting` | Signal or remote disconnect before admission, null start. |
+| `aborted` | Admitted to the waiting list but a later queue invariant or handoff failed before the running marker. Exit 1, null start. |
 | `refused-disk` | Head failed the disk gate, exit 75. |
 | `refused-prepare` | Remote preparation failed or was cancelled before command launch. |
 | `finished` | Execution result, launch error or cancellation during execution. |
@@ -783,6 +875,11 @@ buildq -- cargo build --release --locked --offline
 | Argument corpus | Both command forms, reserved words, nested separators, empty/quoted/non-UTF-8 values, multiline scripts, inherited cwd, environment and streams. Compare exact argv bytes and exits for success, 42, 255, 126, 127 and child signals. Normalize only dynamic fields in text comparisons. |
 | Guard | Test direct Cargo paths, toolchain overrides, every separate-value option, attached flags, aliases and filters on each side of `--`. Rejection returns 2 before state or transport access. |
 | Mixed queue | Run Python head with Rust waiter and reverse. Test older sparse tickets, mtime/ctime fallback, exact second line, age boundaries, one-line quoting, ID reset, PID/ID collisions and legacy logs. Verify both implementations see one running head. |
+| Admission invariants | Under real flocks inject `1-old.job`, a nonnumeric name, a 21-digit sequence, duplicate prefixes, a running non-head and two runners. Status must show all live entries and errors. Assert exit 1 and no new ticket, bypass or promotion. Repeat between head selection and supervisor recheck. Unlock the bad entry and verify recovery. |
+| PID reuse | Keep the ticket locked while replacing submitter and supervisor identities with mismatched start times. Assert zero signals to bystanders, ticket-scoped Rust cancellation and refusal of unprovable legacy targets. Exercise both sides of handoff. Never invoke Python cancel on a reused PID. |
+| Interruptibility | Stop a holder of `queue.lock` or remote `.lock`. Send INT and TERM separately during acquisition, including status and handoff. Require exit 130 or 143 within one second while the holder stays stopped. Inject mixed signal batches in every order and assert the same precedence and fixed deadline. |
+| Exec | Compare nested and supervised paths with a missing binary (127), no execute bit (126), executable shell text without shebang (1 and no side effect), empty PATH elements and a denied first candidate followed by a working one. |
+| Migration | Compare Python with Rust on a dash-prefixed fixture with and without `--`, `wait 1 2`, `cancel 1 2` in an empty lane and `wait --help`. Verify Rust errors 2 or help 0 without queue access. With a nonexistent relative target and an impossible floor require Python success and Rust 75, no child launch or directory creation in Rust. Repeat with an existing parent and sufficient space. |
 | FIFO | Hold a gated head. Release 64 simultaneous submitters, record actual sorted ticket order under the guard, then open the gate. Repeat 20 rounds. Assert identical start order, no overlapping in-lane intervals and no missing jobs. Demonstrate overlap across main, fast and a custom lane, and shared fast aliases. |
 | Crash reaping | Inject death before and after lock, partial write, enqueue and handoff. SIGKILL waiting submitters. Verify unlocked entries disappear on the next mutation and never in status. A live lock with dead, EPERM or recycled PID stays. A malformed live ticket must prevent a second runner. |
 | Supervision | Check SID, PGID, inherited nice 15 and floor 10. Trap each signal in a leader and worker. Let the leader exit early and a grandchild ignore TERM. Require forwarding, five-second escalation, no live group members and the original signal result. Flood signals during spawn, verify no unrelated target or zombie child. |
