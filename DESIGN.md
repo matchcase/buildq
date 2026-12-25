@@ -101,7 +101,8 @@ Use `std` for files, locks, time and Unix streams. Use
 `libc` for the remaining OS calls, `signal-hook` for pollable signal delivery
 and `getrandom::fill` for collision-resistant filenames. Serde provides typed
 records and profiles. JSON arbitrary precision preserves all 20-digit ticket
-sequences in status and history, including values above u64::MAX. TOML needs parsing only. Use `shlex` for shell-word
+sequences in status and history, including values above `u64::MAX`. TOML
+needs parsing only. Use `shlex` for shell-word
 inspection and POSIX remote shell quoting. Keep local argv opaque and
 encode rsync's transport argument with its own grammar.
 Use the standard test harness and subprocess fixtures, with no dev dependencies.
@@ -789,6 +790,8 @@ In `path` mode probe the existing executable. Incompatibility returns
 **Reserve before sending sources.** Run `--remote-run reserve` over SSH.
 Supply key, nonce, policy and a conservative upload estimate from the local
 source walk, including extras, directory entries and allocation rounding.
+Interpret anchored rules relative to the transfer root and directory rules
+only for directories. Count entries whenever a pattern match is uncertain.
 Under the worktree and base capacity locks, reclaim eligible abandoned
 uploads, then measure ordinary-user free space on the staging filesystem
 and allocated usage across B. Include outstanding reservations exactly
@@ -797,8 +800,18 @@ space falls below `min_free_gb`, projected base use exceeds `max_base_gb`,
 or measurement fails. No generation payload or receiver may start before
 success. Store an expiring reservation with the projected bytes. Issue two
 independent single-use tokens in the reservation response, one for receipt
-and one valid only after successful publication for claiming the job.
-Release the locks before replying.
+and one for claiming the job after publication. Initialize the lease and
+owner record in a private staging directory, then atomically rename it to
+the nonce without replacing any existing entry. Release the locks before
+replying.
+
+If a transfer fails before dispatch, `--remote-run abandon` can release
+a reserved or ready upload. Send the base, key, nonce and unused claim
+token in a private frame. Verify the identity, both locks, free lease,
+phase and absence of live groups before cleanup. A client must never
+attempt this after dispatch. Reclaim unbound bootstrap files after an
+hour, preserving the shared status executable, busy pins and names bound
+to generations across all mirrors.
 
 **Receive.** Run [rsync](https://download.samba.org/pub/rsync/rsync.1)
 from the source parent using `./`-prefixed relative sources, the compiled
@@ -842,9 +855,13 @@ The trade-off is a full source transfer and a cold project build per request.
 
 Keep a private, atomically updated owner record outside transferred files.
 It names the UID, worktree, nonce, phase, reservation bytes, last transition,
-lease holder PID and start time, receiver identity, job PGID and bound
-ticket as each becomes available. A receiver or claimant holds the generation lease continuously
-during its phase. Claim with a nonblocking exclusive lease and revalidate
+lease holder PID and start time, receiver identity, helper and job PGIDs
+and bound ticket as each becomes available. Gate every generation child
+before exec until its identity is durable. Clear it only after reaping
+and confirming the process group is gone. Explicit pre-receiver and verified
+phases distinguish safe recovery points from a receiving record with an
+unknown receiver. A receiver or claimant holds the generation lease
+continuously during its phase. Claim with a nonblocking exclusive lease and revalidate
 metadata after acquisition. A second claim or expired token fails closed.
 A live claimant retains its lease while waiting in the queue, even for days.
 
@@ -878,7 +895,7 @@ builds or unrelated writers can still consume free space.
 ### Internal run protocol and disconnects
 
 The remote side is the same binary. `--remote-run` is an internal,
-version-checked entrypoint. Probe, reserve, receive and run have distinct parsers.
+version-checked entrypoint. Probe, reserve, receive, abandon and run have distinct parsers.
 Reject malformed requests before queueing. A run starts one non-PTY SSH
 process with a **private stdin pipe**. The submitter owns its only write
 end. All copies are CLOEXEC.
@@ -903,7 +920,9 @@ end. All copies are CLOEXEC.
   64 KiB). Protocol v1 assigns kinds 1–4 respectively. Hand off the sole
   frame writer with the ticket. Keep SSH's own stderr separate. Drain both
   child streams with bounded buffers and nonblocking I/O while watching
-  signals, deadlines and transport errors. Drop broken sinks and keep reaping.
+  signals, deadlines and transport errors. Poll inherited streams before
+  bounded writes. Change status flags only on private pipe ends. Drop
+  broken sinks and keep reaping.
 - **Bound the output tail.** After leader exit and required process-group
   shutdown, reap the leader and drain remaining capture pipes for at most
   **500 ms** on a monotonic clock. Normal completion starts the timer on
