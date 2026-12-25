@@ -447,6 +447,7 @@ pub fn receive(
     if !hex(token) || !receiver_args(a) {
         return Err(usage("invalid rsync receiver arguments"));
     }
+    ev.protocol_input = true;
     let s = Store::open(base, key, false)?;
     let _locks = s.locks(ev)?;
     let g = s.generation(nonce)?;
@@ -471,14 +472,21 @@ pub fn receive(
         enter(&g)?;
         let mut args = vec![OsString::from("rsync")];
         args.extend(strings(a));
-        let pid = supervise::spawn(ev, &args, &transport_env(), [-1; 3], &[])?;
-        o.receiver = Some(Process::new(pid));
-        let written = o.save(&g, Phase::Receiving);
-        if written.is_err() {
-            supervise::send(-pid, libc::SIGKILL)
-        }
+        let pid = supervise::spawn_at(
+            ev,
+            &args,
+            &transport_env(),
+            [-1; 3],
+            &[],
+            None,
+            Some(|pid| {
+                o.receiver = Some(Process::new(pid));
+                o.save(&g, Phase::Receiving)
+            }),
+        )?;
+        ev.protocol_input = false;
         let code = supervise::monitor(ev, pid, supervise::Mode::Group, supervise::idle)?;
-        written?;
+
         ev.check()?;
         if code != 0 {
             return Err(temp("rsync verification failed"));

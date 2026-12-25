@@ -409,9 +409,10 @@ pub fn enqueue(
     let guard = q.guard(ev)?;
     let jobs = guard.scan(true)?;
     ev.check()?;
-    if jobs
-        .first()
-        .is_some_and(|j| j.running && var("BUILDQ_ACTIVE_JOB").as_ref() == Some(&j.name))
+    if !ev.control
+        && jobs
+            .first()
+            .is_some_and(|j| j.running && var("BUILDQ_ACTIVE_JOB").as_ref() == Some(&j.name))
     {
         drop(guard);
         return Err(supervise::direct(&argv));

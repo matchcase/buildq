@@ -241,12 +241,16 @@ impl<'a> Task<'a> {
         if writer.is_none() {
             stdio[0] = null.as_raw_fd()
         }
-        let pid = supervise::spawn_at(ev, self.args, self.env, stdio, &[], self.cwd)?;
+        let pid = supervise::spawn_at(
+            ev,
+            self.args,
+            self.env,
+            stdio,
+            &[],
+            self.cwd,
+            stream.then_some(publish),
+        )?;
         drop((input, stdout, stderr));
-        let published = publish(pid);
-        if published.is_err() {
-            supervise::send(-pid, libc::SIGKILL)
-        }
         let mut output = Output {
             code: 0,
             out: vec![],
@@ -361,7 +365,7 @@ impl<'a> Task<'a> {
                 break;
             }
         }
-        published?;
+
         if let Some(s) = ev.signal {
             return Err(Error(128 + s as u8, "cancelled".into()));
         }

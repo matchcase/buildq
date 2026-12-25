@@ -13,7 +13,7 @@ description = "A foreground FIFO build queue for shared workstations"
 getrandom = "=0.4.4"
 libc = "=0.2.191"
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 shlex = "=2.0.1"
 signal-hook = { version = "=0.3.18", default-features = false, features = ["iterator"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }

@@ -56,6 +56,7 @@ pub fn alive(pid: i32, start: Option<u64>) -> Option<bool> {
 pub struct Events {
     signals: SignalDelivery<UnixStream, SignalOnly>,
     pub control: bool,
+    pub protocol_input: bool,
     pub marker: Option<(Dir, String)>,
     pub signal: Option<i32>,
     pending: [bool; 3],
@@ -73,6 +74,7 @@ impl Events {
         let ev = Self {
             signals,
             control: false,
+            protocol_input: false,
             marker: None,
             signal: None,
             pending: [false; 3],
@@ -92,7 +94,14 @@ impl Events {
     pub fn pump(&mut self, ms: i32, extra: &mut [libc::pollfd]) {
         let mut fds = vec![
             pollfd(self.signals.get_read().as_raw_fd(), libc::POLLIN),
-            pollfd(if self.control { 0 } else { -1 }, libc::POLLIN),
+            pollfd(
+                if self.control || self.protocol_input {
+                    0
+                } else {
+                    -1
+                },
+                if self.control { libc::POLLIN } else { 0 },
+            ),
         ];
         fds.extend_from_slice(extra);
         // poll borrows only these initialized elements, and returns early on EINTR.
@@ -103,6 +112,7 @@ impl Events {
         extra.copy_from_slice(&fds[2..]);
         if fds[1].revents != 0 {
             self.control = false;
+            self.protocol_input = false;
             self.raise(SIGTERM)
         }
         let signals = self.signals.pending();
@@ -297,7 +307,15 @@ pub fn spawn(
     stdio: [RawFd; 3],
     handoff: &[RawFd],
 ) -> Result<i32> {
-    spawn_at(ev, a, env, stdio, handoff, None)
+    spawn_at(
+        ev,
+        a,
+        env,
+        stdio,
+        handoff,
+        None,
+        None::<fn(i32) -> Result<()>>,
+    )
 }
 pub fn spawn_at(
     ev: &mut Events,
@@ -306,11 +324,16 @@ pub fn spawn_at(
     stdio: [RawFd; 3],
     handoff: &[RawFd],
     cwd: Option<&std::path::Path>,
+    publish: Option<impl FnOnce(i32) -> Result<()>>,
 ) -> Result<i32> {
     let cwd = cwd.map(|p| fs::cstr(p.as_os_str())).transpose()?;
     let e = Exec::new(a, env)?;
     let (mut r, w) = pipe()?;
     let err = w.as_raw_fd();
+    // Receivers and remote jobs must have a durable process identity before
+    // they can write. A dead parent closes the gate without releasing them.
+    let gate = publish.as_ref().map(|_| pipe()).transpose()?;
+    let gate_fds = gate.as_ref().map(|(r, w)| (r.as_raw_fd(), w.as_raw_fd()));
     ev.check()?;
     mask(true)?;
     // After fork only async-signal-safe operations touch prepared memory.
@@ -334,6 +357,20 @@ pub fn spawn_at(
                     ok = libc::fcntl(fd, libc::F_SETFD, 0) == 0
                 }
             }
+            if let Some((reader, writer)) = gate_fds {
+                libc::close(writer);
+                let mut token = 0u8;
+                loop {
+                    let n = libc::read(reader, (&raw mut token).cast(), 1);
+                    if n == 1 {
+                        break;
+                    }
+                    if n == 0 || *fs::errno() != libc::EINTR {
+                        libc::_exit(1)
+                    }
+                }
+                libc::close(reader);
+            }
             if ok && handoff.is_empty() {
                 ok = mask(false).is_ok()
             }
@@ -347,6 +384,17 @@ pub fn spawn_at(
     drop(w);
     mask(false)?;
     let pid = child?;
+    if let (Some(f), Some((reader, mut writer))) = (publish, gate) {
+        drop(reader);
+        let release = f(pid)
+            .and_then(|_| ev.check())
+            .and_then(|_| Ok(writer.write_all(&[1])?));
+        drop(writer);
+        if let Err(e) = release {
+            let _ = reap(pid);
+            return Err(e);
+        }
+    }
     let mut b = [0; 4];
     match r.read_exact(&mut b) {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(pid),

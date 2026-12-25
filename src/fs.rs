@@ -18,11 +18,7 @@ pub fn uid() -> u32 {
 pub fn random() -> io::Result<String> {
     let mut b = [0; 16];
     getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(u128::from_be_bytes(b)
-        .to_be_bytes()
-        .iter()
-        .map(|v| format!("{v:02x}"))
-        .collect())
+    Ok(format!("{:032x}", u128::from_be_bytes(b)))
 }
 pub fn errno() -> *mut libc::c_int {
     // libc exposes per-thread errno through different functions on Darwin and Linux.
@@ -84,28 +80,39 @@ impl AsRawFd for Dir {
 }
 impl Dir {
     pub fn open(path: &Path, create: bool) -> io::Result<Self> {
-        // Resolve an existing ancestor (including platform aliases such as /tmp on Darwin).
-        if create && !path.exists() {
-            let p = path
-                .parent()
-                .ok_or_else(|| io::Error::other("missing parent"))?;
-            if !p.exists() {
-                Self::open(p, true)?;
-            }
+        // Walk from a trusted root, never following a substituted parent.
+        #[cfg(target_os = "macos")]
+        let expanded;
+        #[cfg(target_os = "macos")]
+        let path = if path.starts_with("/tmp") || path.starts_with("/var") {
+            expanded = Path::new("/private").join(path.strip_prefix("/").unwrap());
+            &expanded
+        } else {
+            path
+        };
+        let root = if path.is_absolute() { c"/" } else { c"." };
+        let mut d = Self(openat(libc::AT_FDCWD, root, libc::O_DIRECTORY)?);
+        for part in path.components() {
+            use std::path::Component;
+            let name = match part {
+                Component::Normal(n) => n,
+                Component::ParentDir => OsStr::new(".."),
+                _ => continue,
+            };
+            let c = cstr(name)?;
+            let next = || openat(d.as_raw_fd(), &c, libc::O_DIRECTORY);
+            d = Self(match next() {
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                    if let Err(e) = d.mkdir(name)
+                        && e.kind() != io::ErrorKind::AlreadyExists
+                    {
+                        return Err(e);
+                    }
+                    next()?
+                }
+                res => res?,
+            });
         }
-        if create {
-            use std::os::unix::fs::DirBuilderExt;
-            if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(path)
-                && e.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Err(e);
-            }
-        }
-        let d = Self(openat(
-            libc::AT_FDCWD,
-            &cstr(path.as_os_str())?,
-            libc::O_DIRECTORY,
-        )?);
         owned(&d.0.metadata()?)?;
         Ok(d)
     }
