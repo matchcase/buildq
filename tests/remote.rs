@@ -35,6 +35,14 @@ if op.endswith("--remote-run run"):
         os.write(1, b"\x04\x00\x00\x00\x01\x00" * 2)
         sys.exit(0)
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL":"C"}
+if op.endswith("--remote-run run") and os.getenv("STALL_FRAMES"):
+    import subprocess
+    # Keep the SSH pipe open without consuming even a single frame.
+    with subprocess.Popen(["sh","-c",op],env=env,stdout=subprocess.PIPE) as p:
+        try: sys.exit(p.wait(timeout=5))
+        except subprocess.TimeoutExpired:
+            Path("frame-timeout").touch()
+            sys.exit(42)
 if op.endswith("--remote-run run") and os.getenv("CHECK_FLAGS"):
     import fcntl, subprocess
     def flags(): return [fcntl.fcntl(i, fcntl.F_GETFL) for i in range(3)]
@@ -729,6 +737,65 @@ fn stalled_output_does_not_trap_the_relay() {
     let _reader = child.stdout.take().unwrap();
     until(|| child.try_wait().unwrap().is_some());
     assert_eq!(child.wait().unwrap().code(), Some(75));
+}
+
+// Force sustained backpressure before the command can exit. Verify the
+// healthy stream still carries bytes emitted after the last blocked write.
+const FLOOD: &str = r#"import sys
+stream, other = sys.stdout.buffer, sys.stderr.buffer
+if sys.argv[1] == 'stderr':
+    stream, other = other, stream
+for _ in range(128):
+    stream.write(b'x' * 32768)
+stream.flush()
+other.write(b'finished writing\n')
+"#;
+
+#[test]
+fn sustained_stall_drops_only_the_blocked_sink() {
+    for stalled in ["stdout", "stderr"] {
+        let f = fixture();
+        let mut child = remote(&f)
+            .args(["python3", "-c", FLOOD, stalled])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Do not drain either pipe until exit. The healthy stream contains
+        // only diagnostics and the small completion marker.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let exited = child.try_wait().unwrap().is_some();
+        let out = child.wait_with_output().unwrap();
+        assert!(exited, "{stalled} backpressure prevented exit");
+        assert_eq!(out.status.code(), Some(75));
+        assert_eq!(records(&f)[0]["exit"], 0);
+        if stalled == "stdout" {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("finished writing"), "{err}");
+            assert!(err.contains("stdout stalled"), "{err}");
+        } else {
+            assert_eq!(out.stdout, b"finished writing\n");
+        }
+    }
+}
+
+#[test]
+fn sustained_ssh_stall_does_not_block_the_remote_command() {
+    let f = fixture();
+    let out = expect(
+        remote(&f)
+            .env("STALL_FRAMES", "1")
+            .args(["python3", "-c", FLOOD, "stdout"]),
+        75,
+    );
+    assert!(!f.path("home/frame-timeout").exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("remote output transport blocked"));
+    let log = records(&f);
+    assert_eq!(log[0]["exit"], 0);
+    assert_eq!(log[0]["output_truncated"], true);
 }
 
 #[test]

@@ -10,6 +10,10 @@ use supervise::{Mode, nonblock, pollfd};
 
 const TAIL: Duration = Duration::from_millis(500);
 const BUFFER: usize = 512 * 1024;
+// Let the client shed an individual stalled stream before the server
+// abandons the shared channel carrying both streams and the exit frame.
+const CLIENT_STALL: Duration = Duration::from_millis(500);
+const FRAME_STALL: Duration = Duration::from_secs(2);
 pub const LIMIT: usize = 16 * 1024 * 1024;
 // Readiness on a shared FD can be stolen between poll and write. A writer
 // owns a CLOEXEC duplicate, never changes its flags, and acknowledges each
@@ -104,6 +108,7 @@ fn write_batch(output: &mut File, mut data: &[u8]) -> io::Result<()> {
 struct Sink {
     data: Vec<u8>,
     relay: Option<Relay>,
+    full_deadline: Option<Instant>,
     broken: bool,
 }
 impl Sink {
@@ -123,10 +128,16 @@ impl Sink {
         {
             return (r.inflight != 0).then(|| pollfd(r.ack.as_raw_fd(), libc::POLLIN));
         }
+        self.fail();
+        None
+    }
+    fn fail(&mut self) {
+        // Detach without waiting for the borrowed write. Future pushes are
+        // discarded, so the child can finish even if this reader never moves.
         self.broken = true;
         self.relay = None;
         self.data.clear();
-        None
+        self.full_deadline = None;
     }
     fn drain(&mut self, fd: i32) -> bool {
         let end = Instant::now() + TAIL;
@@ -354,6 +365,7 @@ impl<'a> Task<'a> {
         let mut pos = 0;
         let mut timed_out = false;
         let mut overflow = false;
+        let mut stalled_output = None;
         let started = Instant::now();
         let mut service = |ev: &mut Events, ms: i32, draining: bool| {
             if kind == Kind::Probe && !draining && started.elapsed() >= Duration::from_secs(8) {
@@ -366,9 +378,30 @@ impl<'a> Task<'a> {
             let mut fds = vec![];
             let mut full = false;
             let mut pending = false;
+            let mut wait = if kind == Kind::Probe { ms.min(50) } else { ms };
             let mut pump_sink = |s: &mut Sink, fd| {
-                if let Some(ack) = s.flush(fd) {
-                    full |= s.buffered() >= BUFFER;
+                let ack = s.flush(fd);
+                if s.buffered() < BUFFER {
+                    s.full_deadline = None;
+                } else {
+                    // Backpressure is temporary. Waiting for child exit to
+                    // start a deadline would deadlock a full capture pipe.
+                    let now = Instant::now();
+                    let limit = if remote { CLIENT_STALL } else { FRAME_STALL };
+                    let end = s.full_deadline.get_or_insert(now + limit);
+                    if now >= *end {
+                        s.fail();
+                        if remote {
+                            stalled_output = Some(if fd == 1 { "stdout" } else { "stderr" });
+                        } else {
+                            ev.truncated = true;
+                        }
+                        return;
+                    }
+                    wait = wait.min((*end - now).as_millis().max(1) as i32);
+                    full = true;
+                }
+                if let Some(ack) = ack {
                     fds.push(ack);
                     pending = true;
                 }
@@ -395,7 +428,7 @@ impl<'a> Task<'a> {
             if draining && !pending && pipes.iter().all(Option::is_none) {
                 return true;
             }
-            ev.pump(if kind == Kind::Probe { ms.min(50) } else { ms }, &mut fds);
+            ev.pump(wait, &mut fds);
             if let Some(w) = &mut writer
                 && pos < self.input.len()
             {
@@ -490,7 +523,13 @@ impl<'a> Task<'a> {
                     "lost remote result, outcome uncertain. Do not replay automatically.",
                 ));
             }
-            output.code = decoder.result.unwrap()
+            output.code = decoder.result.unwrap();
+            if let Some(name) = stalled_output {
+                return Err(temp(format!(
+                    "{name} stalled, output truncated. Remote command exited with status {}.",
+                    output.code
+                )));
+            }
         } else {
             output.code = status
         }

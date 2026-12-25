@@ -927,8 +927,12 @@ end. All copies are CLOEXEC.
   signals, deadlines and transport errors. Send at most one batch per
   inherited stream to its writer thread and poll the private acknowledgment
   pipe. Only the writer can block on the caller's stream. Never join a
-  stalled writer or change caller file status flags. Drop broken sinks
-  and keep reaping.
+  stalled writer or change caller file status flags. If a 512 KiB buffer
+  stays full for 500 ms on the client, drop only that sink. Allow two
+  seconds for a full shared SSH channel so the client can resume reading
+  first. Keep draining the child pipes and discard undeliverable bytes
+  even before the leader exits. Report truncated delivery with exit 75
+  on the client and preserve the command's exit status in remote history.
 - **Bound the output tail.** After leader exit and required process-group
   shutdown, reap the leader and drain remaining capture pipes for at most
   **500 ms** on a monotonic clock. Normal completion starts the timer on
