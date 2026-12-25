@@ -12,7 +12,9 @@ use cli::Action;
 use error::*;
 use std::{env, process::ExitCode};
 fn main() -> ExitCode {
-    run().unwrap_or_else(Error::report).into()
+    let code = run().unwrap_or_else(Error::report);
+    remote::stream::finish_diagnostics();
+    code.into()
 }
 fn run() -> Result<u8> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -20,6 +22,7 @@ fn run() -> Result<u8> {
         return supervise::supervisor(&args[1..]);
     }
     if args.first().is_some_and(|x| x == "--remote-run") {
+        remote::stream::enable_diagnostics();
         return remote::entry(&args[1..], &mut supervise::Events::new()?);
     }
     let cli = cli::parse(args)?;
@@ -39,7 +42,10 @@ fn run() -> Result<u8> {
     match cli.action {
         Action::Print(_) => unreachable!(),
         Action::Run(a, None) => supervise::submit(&s, lane, a, ev),
-        Action::Run(a, Some(p)) => remote::submit(&s, &p, a, ev),
+        Action::Run(a, Some(p)) => {
+            remote::stream::enable_diagnostics();
+            remote::submit(&s, &p, a, ev)
+        }
         Action::Wait(sel) => queue::wait(
             &queue::LanePaths::writable(&s, lane)?,
             ev,

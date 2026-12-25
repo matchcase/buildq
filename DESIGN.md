@@ -792,6 +792,10 @@ Supply key, nonce, policy and a conservative upload estimate from the local
 source walk, including extras, directory entries and allocation rounding.
 Interpret anchored rules relative to the transfer root and directory rules
 only for directories. Count entries whenever a pattern match is uncertain.
+Send the byte estimate and entry count, including implied parents. Use
+the destination filesystem's larger block or fragment size with a 4 KiB
+minimum. Allow one block of rounding slack and two metadata blocks per
+entry in addition to the rounded byte estimate.
 Under the worktree and base capacity locks, reclaim eligible abandoned
 uploads, then measure ordinary-user free space on the staging filesystem
 and allocated usage across B. Include outstanding reservations exactly
@@ -920,9 +924,11 @@ end. All copies are CLOEXEC.
   64 KiB). Protocol v1 assigns kinds 1–4 respectively. Hand off the sole
   frame writer with the ticket. Keep SSH's own stderr separate. Drain both
   child streams with bounded buffers and nonblocking I/O while watching
-  signals, deadlines and transport errors. Poll inherited streams before
-  bounded writes. Change status flags only on private pipe ends. Drop
-  broken sinks and keep reaping.
+  signals, deadlines and transport errors. Send at most one batch per
+  inherited stream to its writer thread and poll the private acknowledgment
+  pipe. Only the writer can block on the caller's stream. Never join a
+  stalled writer or change caller file status flags. Drop broken sinks
+  and keep reaping.
 - **Bound the output tail.** After leader exit and required process-group
   shutdown, reap the leader and drain remaining capture pipes for at most
   **500 ms** on a monotonic clock. Normal completion starts the timer on
@@ -931,8 +937,9 @@ end. All copies are CLOEXEC.
   writes reset the timer. At expiry close both read ends even if an escaped
   descendant still holds a writer. Flag truncated output in the end record
   as `output_truncated: true` and warn when possible. Apply the same bound
-  to captured prepare helpers. End logging and lock release never wait on
-  a pipe or SSH consumer.
+  to captured prepare helpers. A failure to update reaped child metadata
+  after draining emits a warning and preserves the completed exit status.
+  End logging and lock release never wait on a pipe or SSH consumer.
 - Make one bounded final flush (at most 500 ms) after recording the result
   and releasing locks. Preserve complete frame boundaries. On an unfinished
   frame or blocked transport close the connection without claiming success.

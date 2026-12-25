@@ -1,69 +1,150 @@
-//! Single-threaded, bounded duplex I/O. A slow pipe never delays child reaping.
+//! Bounded duplex I/O. Only isolated writers touch borrowed output streams.
 use super::*;
 use std::{
     cell::RefCell,
     io::{Read, Write},
+    os::fd::AsFd,
+    sync::mpsc::{SyncSender, sync_channel},
 };
 use supervise::{Mode, nonblock, pollfd};
 
 const TAIL: Duration = Duration::from_millis(500);
 const BUFFER: usize = 512 * 1024;
 pub const LIMIT: usize = 16 * 1024 * 1024;
+// Readiness on a shared FD can be stolen between poll and write. A writer
+// owns a CLOEXEC duplicate, never changes its flags, and acknowledges each
+// batch on a private pipe. Only one batch may be outstanding per stream.
+// No join on shutdown: a blocked write must never delay the CLI's exit.
+struct Relay {
+    send: SyncSender<Vec<u8>>,
+    ack: File,
+    inflight: usize,
+}
+impl Relay {
+    fn new(fd: i32) -> io::Result<Self> {
+        let mut output = File::from(match fd {
+            1 => io::stdout().as_fd().try_clone_to_owned()?,
+            2 => io::stderr().as_fd().try_clone_to_owned()?,
+            _ => unreachable!(),
+        });
+        let (ack, mut done) = supervise::pipe()?;
+        nonblock(&ack)?;
+        let (send, recv) = sync_channel::<Vec<u8>>(1);
+        // Deliver cancellation to the event-loop thread even during fork.
+        supervise::mask(true)?;
+        let worker = std::thread::Builder::new()
+            .name(format!("buildq-output-{fd}"))
+            .spawn(move || {
+                for data in recv {
+                    if write_batch(&mut output, &data).is_err() || done.write_all(&[1]).is_err() {
+                        break;
+                    }
+                }
+            });
+        supervise::mask(false)?;
+        worker?;
+        Ok(Self {
+            send,
+            ack,
+            inflight: 0,
+        })
+    }
+
+    fn advance(&mut self, data: &mut Vec<u8>) -> io::Result<()> {
+        if self.inflight != 0 {
+            match self.ack.read(&mut [0]) {
+                Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(_) => self.inflight = 0,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !data.is_empty() {
+            self.inflight = data.len();
+            self.send
+                .try_send(std::mem::take(data))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(())
+    }
+}
+
+// The caller may already have set O_NONBLOCK. Only the writer waits here.
+fn write_batch(output: &mut File, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match output.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut ready = pollfd(output.as_raw_fd(), libc::POLLOUT);
+                // One live descriptor, borrowed for the duration of poll.
+                let rc = unsafe { libc::poll(&mut ready, 1, -1) };
+                if rc < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Sink {
     data: Vec<u8>,
-    sent: usize,
+    relay: Option<Relay>,
     broken: bool,
 }
 impl Sink {
-    fn flush(&mut self, fd: i32) {
-        // dup/fork share status flags with the caller. Poll before each bounded
-        // write instead of changing O_NONBLOCK on a borrowed description.
-        for _ in 0..16 {
-            if self.broken || self.sent == self.data.len() {
-                return;
-            }
-            let mut ready = pollfd(fd, libc::POLLOUT);
-            // One initialized pollfd. A full pipe defers output to the next pump.
-            let n = unsafe { libc::poll(&mut ready, 1, 0) };
-            if n == 0 || (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
-            {
-                return;
-            }
-            if ready.revents & libc::POLLOUT != 0 {
-                let buf = &self.data[self.sent..];
-                // The initialized slice stays alive throughout the write.
-                let n =
-                    unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len().min(libc::PIPE_BUF)) };
-                if n > 0 {
-                    self.sent += n as usize;
-                    if self.sent == self.data.len() {
-                        self.sent = 0;
-                        self.data.clear()
-                    }
-                    continue;
-                }
-                if n < 0
-                    && matches!(
-                        io::Error::last_os_error().kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    )
-                {
-                    return;
-                }
-            }
-            self.broken = true;
-            self.data.clear();
-            self.sent = 0
+    fn buffered(&self) -> usize {
+        self.data.len() + self.relay.as_ref().map_or(0, |r| r.inflight)
+    }
+    // Return a pollable completion FD, never the inherited stream.
+    fn flush(&mut self, fd: i32) -> Option<libc::pollfd> {
+        if self.buffered() == 0 {
+            return None;
         }
+        if self.relay.is_none() {
+            self.relay = Relay::new(fd).ok();
+        }
+        if let Some(r) = &mut self.relay
+            && r.advance(&mut self.data).is_ok()
+        {
+            return (r.inflight != 0).then(|| pollfd(r.ack.as_raw_fd(), libc::POLLIN));
+        }
+        self.broken = true;
+        self.relay = None;
+        self.data.clear();
+        None
+    }
+    fn drain(&mut self, fd: i32) -> bool {
+        let end = Instant::now() + TAIL;
+        while let Some(mut ack) = self.flush(fd) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            // The relay keeps the acknowledgment pipe open across poll.
+            unsafe {
+                libc::poll(&mut ack, 1, left.as_millis().max(1) as i32);
+            }
+        }
+        !self.broken
     }
     fn push(&mut self, kind: u8, b: &[u8]) {
         if self.broken {
             return;
-        }
-        if self.sent > 0 {
-            self.data.drain(..self.sent);
-            self.sent = 0
         }
         if kind != 0 {
             self.data.push(kind);
@@ -72,39 +153,44 @@ impl Sink {
         self.data.extend_from_slice(b)
     }
 }
-thread_local! {static FRAMES:RefCell<Option<Sink>>=const {RefCell::new(None)};}
+
+thread_local! {
+    static FRAMES:RefCell<Option<Sink>>=const {RefCell::new(None)};
+    static STDERR:RefCell<Option<Sink>>=const {RefCell::new(None)};
+}
+pub fn enable_diagnostics() {
+    STDERR.set(Some(Sink::default()));
+}
+pub fn finish_diagnostics() {
+    if let Some(mut s) = STDERR.take() {
+        s.drain(2);
+    }
+}
 pub fn begin() {
+    enable_diagnostics();
     FRAMES.set(Some(Sink::default()));
 }
 pub fn diagnostic(s: &str) -> bool {
-    FRAMES.with_borrow_mut(|v| {
-        let Some(w) = v else { return false };
-        if w.data.len() < BUFFER {
+    let emit = |sink: &mut Option<Sink>, fd, kind| {
+        let Some(w) = sink else { return false };
+        if w.buffered() < BUFFER {
             let msg = format!("buildq: {s}\n");
-            w.push(3, &msg.as_bytes()[..msg.len().min(65536)]);
-            w.flush(1)
+            w.push(kind, &msg.as_bytes()[..msg.len().min(65536)]);
+            w.flush(fd);
         }
         true
-    })
+    };
+    FRAMES.with_borrow_mut(|v| emit(v, 1, 3)) || STDERR.with_borrow_mut(|v| emit(v, 2, 0))
 }
 pub fn finish(code: u8) -> Result<u8> {
     let Some(mut w) = FRAMES.take() else {
         return Ok(code);
     };
     w.push(4, &[code]);
-    let end = Instant::now() + TAIL;
-    loop {
-        w.flush(1);
-        if w.broken || Instant::now() >= end {
-            return Err(temp("remote output transport blocked"));
-        }
-        if w.data.is_empty() {
-            return Ok(0);
-        }
-        let mut fd = pollfd(1, libc::POLLOUT);
-        unsafe {
-            libc::poll(&mut fd, 1, 10);
-        }
+    if w.drain(1) {
+        Ok(0)
+    } else {
+        Err(temp("remote output transport blocked"))
     }
 }
 pub fn frame(data: &impl Serialize) -> Result<Vec<u8>> {
@@ -159,7 +245,7 @@ struct Decoder {
     buf: Vec<u8>,
     result: Option<u8>,
     bad: bool,
-    sinks: [Sink; 2],
+    stdout: Sink,
 }
 impl Decoder {
     fn consume(&mut self, data: &[u8]) {
@@ -180,8 +266,10 @@ impl Decoder {
             }
             if kind == 4 {
                 self.result = Some(self.buf[5])
+            } else if kind == 1 {
+                self.stdout.push(0, &self.buf[5..5 + n])
             } else {
-                self.sinks[usize::from(kind != 1)].push(0, &self.buf[5..5 + n])
+                STDERR.with_borrow_mut(|s| s.as_mut().unwrap().push(0, &self.buf[5..5 + n]))
             }
             self.buf.drain(..5 + n);
         }
@@ -278,23 +366,21 @@ impl<'a> Task<'a> {
             let mut fds = vec![];
             let mut full = false;
             let mut pending = false;
+            let mut pump_sink = |s: &mut Sink, fd| {
+                if let Some(ack) = s.flush(fd) {
+                    full |= s.buffered() >= BUFFER;
+                    fds.push(ack);
+                    pending = true;
+                }
+            };
             FRAMES.with_borrow_mut(|v| {
                 if let Some(w) = v {
-                    w.flush(1);
-                    full = w.data.len() >= BUFFER;
-                    if !w.data.is_empty() {
-                        fds.push(pollfd(1, libc::POLLOUT));
-                        pending = true
-                    }
+                    pump_sink(w, 1);
                 }
             });
-            for (i, s) in decoder.sinks.iter_mut().enumerate() {
-                s.flush(1 + i as i32);
-                full |= s.data.len() >= BUFFER;
-                if !s.data.is_empty() {
-                    fds.push(pollfd(1 + i as i32, libc::POLLOUT));
-                    pending = true
-                }
+            if remote {
+                pump_sink(&mut decoder.stdout, 1);
+                STDERR.with_borrow_mut(|s| pump_sink(s.as_mut().unwrap(), 2));
             }
             if let Some(w) = &writer
                 && pos < self.input.len()
@@ -419,11 +505,10 @@ pub fn stdin_file() -> io::Result<File> {
 
 pub fn before_handoff() -> Result<()> {
     FRAMES.with_borrow_mut(|slot| {
-        if let Some(s) = slot {
-            s.flush(1);
-            if s.broken || !s.data.is_empty() {
-                return Err(temp("blocked SSH before handoff"));
-            }
+        if let Some(s) = slot
+            && !s.drain(1)
+        {
+            return Err(temp("blocked SSH before handoff"));
         }
         Ok(())
     })

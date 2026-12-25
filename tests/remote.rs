@@ -921,3 +921,63 @@ sys.exit(int(sys.argv[1]))
         assert_eq!(records(&f)[0]["exit"], code);
     }
 }
+
+#[test]
+fn competing_writer_saturating_stderr_cannot_hold_up_completion() {
+    use std::os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    };
+    let f = fixture();
+    let (_reader, writer) = UnixStream::pair().unwrap();
+    let script = r#"touch "$HOME/started"
+while [ ! -e "$HOME/release" ]; do sleep .02; done
+echo last-line >&2
+exit 23"#;
+    let mut c = remote(&f)
+        .args(["sh", "-c", script])
+        .stderr(OwnedFd::from(writer.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    f.wait("home/started");
+    // Fill the shared stream without changing the blocking mode seen by
+    // the client. Keep its peer open, but never read from it.
+    let buf = [0u8; 4096];
+    loop {
+        // MSG_DONTWAIT applies only to this send on the live socket.
+        let n = unsafe {
+            libc::send(
+                writer.as_raw_fd(),
+                buf.as_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            break;
+        }
+        assert!(n > 0);
+    }
+    let start = Instant::now();
+    f.write("home/release", "");
+    until(|| c.try_wait().unwrap().is_some());
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(c.wait().unwrap().code(), Some(75));
+    assert_eq!(records(&f)[0]["exit"], 23);
+}
+
+#[test]
+fn relay_acknowledges_all_batches_before_returning() {
+    let f = fixture();
+    let script = "import sys\nfor i in range(256):\n sys.stdout.buffer.write(bytes([i])*8192)\n sys.stderr.buffer.write(b'y'*8192)";
+    let out = expect(remote(&f).args(["python3", "-c", script]), 0);
+    assert_eq!(out.stdout.len(), 256 * 8192);
+    for (i, chunk) in out.stdout.as_chunks::<8192>().0.iter().enumerate() {
+        assert!(chunk.iter().all(|&b| b == i as u8));
+    }
+    assert!(out.stderr.ends_with(&vec![b'y'; 256 * 8192]));
+}

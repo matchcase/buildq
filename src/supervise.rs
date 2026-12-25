@@ -163,15 +163,15 @@ pub fn pollfd(fd: i32, events: i16) -> libc::pollfd {
         revents: 0,
     }
 }
-fn mask(block: bool) -> io::Result<()> {
-    // Single-threaded process. The detached image inherits this blocked set.
+pub fn mask(block: bool) -> io::Result<()> {
+    // Detached images and isolated stream writers inherit this thread's mask.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         for s in CANCEL {
             libc::sigaddset(&mut set, s);
         }
-        cv(libc::sigprocmask(
+        let rc = libc::pthread_sigmask(
             if block {
                 libc::SIG_BLOCK
             } else {
@@ -179,7 +179,10 @@ fn mask(block: bool) -> io::Result<()> {
             },
             &set,
             std::ptr::null_mut(),
-        ))?;
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
     }
     Ok(())
 }
@@ -287,7 +290,7 @@ pub fn direct(a: &[OsString]) -> Error {
     Error::from(io::Error::from_raw_os_error(exec.execute())).context(a[0].to_string_lossy())
 }
 pub fn pipe() -> io::Result<(File, File)> {
-    // No threads or concurrent fork. Both ends are private until explicitly mapped.
+    // Only the event loop forks. Both ends are private until explicitly mapped.
     let mut p = [0; 2];
     cv(unsafe { libc::pipe(p.as_mut_ptr()) })?;
     let f = unsafe { (File::from_raw_fd(p[0]), File::from_raw_fd(p[1])) };
