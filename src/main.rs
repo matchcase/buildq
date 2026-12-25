@@ -1,22 +1,52 @@
 mod cargo_guard;
 mod cli;
+mod config;
+mod disk;
 mod error;
+mod fs;
+mod logs;
+mod queue;
+mod supervise;
+use cli::Action;
 use error::*;
 use std::{env, process::ExitCode};
 fn main() -> ExitCode {
     run().unwrap_or_else(Error::report).into()
 }
 fn run() -> Result<u8> {
-    let cli = cli::parse(env::args_os().skip(1).collect())?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--supervise") {
+        return supervise::supervisor(&args[1..], &mut supervise::Events::new()?);
+    }
+    let cli = cli::parse(args)?;
+    let lane = &cli.lane;
+    if let Action::Print(s) = cli.action {
+        println!("{s}");
+        return Ok(0);
+    }
+    if let Action::Run(a, _) = &cli.action {
+        cargo_guard::check(a)?
+    }
+    if lane == "fast" {
+        warn("--fast lane (short checks run in parallel with the main queue)")
+    }
+    let s = config::Settings::new()?;
+    let ev = &mut supervise::Events::new()?;
     match cli.action {
-        cli::Action::Print(s) => {
-            println!("{s}");
-            Ok(0)
-        }
-        cli::Action::Run(a, _) => {
-            cargo_guard::check(&a)?;
-            Err(fail("queue unavailable"))
-        }
-        _ => Err(fail("queue unavailable")),
+        Action::Print(_) => unreachable!(),
+        Action::Run(a, None) => supervise::submit(&s, lane, a, ev),
+        Action::Run(_, Some(_)) => Err(usage("unknown remote profile")),
+        Action::Wait(sel) => queue::wait(
+            &queue::LanePaths::writable(&s, lane)?,
+            ev,
+            sel.as_deref().unwrap_or(s.cwd.as_os_str()),
+        ),
+        Action::Cancel(sel) => queue::cancel(&queue::LanePaths::writable(&s, lane)?, ev, &sel),
+        Action::Logs { last, json } => logs::show(&s, lane, last, json),
+        Action::Status {
+            local: _,
+            all,
+            json,
+        } => cli::status(queue::snapshots(&s, lane, all, ev)?, json),
     }
 }

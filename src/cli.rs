@@ -180,3 +180,76 @@ pub fn command<T: AsRef<OsStr>>(a: &[T], len: usize) -> String {
         line.chars().take(len).collect()
     }
 }
+
+pub fn status(rows: Vec<serde_json::Value>, json: bool) -> Result<u8> {
+    use std::io::{self, Write};
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::json!({"version":1,"queues":rows}))?;
+        return Ok(0);
+    }
+    for q in rows {
+        let clean = |v: &serde_json::Value| safe(v.as_str().unwrap_or("?"));
+        if let Some(p) = q["profile"].as_str() {
+            write!(out, "{}: ", safe(p))?
+        }
+        write!(
+            out,
+            "queue: {} ({} lane)",
+            clean(&q["path"]),
+            clean(&q["lane"])
+        )?;
+        let Some(jobs) = q["jobs"].as_array() else {
+            writeln!(out, " (not readable here: {})", clean(&q["error"]))?;
+            continue;
+        };
+        writeln!(out)?;
+        if let Some(s) = q["admission_error"].as_str() {
+            writeln!(out, "unsafe for admission: {}", safe(s))?
+        }
+        if jobs.is_empty() {
+            writeln!(out, "Build queue is empty.")?;
+            continue;
+        }
+        for j in jobs {
+            let ticket = clean(&j["ticket"]);
+            let id = if j["id"].is_null() {
+                ticket.trim_end_matches(".job").into()
+            } else {
+                j["id"].to_string()
+            };
+            let args: Vec<_> = j["argv"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str())
+                .collect();
+            let cmd = if args.is_empty() {
+                let s = clean(&j["command"]);
+                if s.chars().count() > 140 {
+                    format!("{}...", s.chars().take(137).collect::<String>())
+                } else {
+                    s
+                }
+            } else {
+                command(&args, 140)
+            };
+            write!(
+                out,
+                "#{id:<4} {:7} {:>7}  {cmd}  in {}",
+                clean(&j["state"]),
+                crate::logs::age(j["age_seconds"].as_f64().unwrap_or(0.)),
+                clean(&j["directory"])
+            )?;
+            if let Some(pid) = j["pid"].as_i64() {
+                write!(out, "  pid {pid}")?
+            }
+            if let Some(e) = j["ordering_error"].as_str() {
+                write!(out, "  {ticket}: {}", safe(e))?
+            }
+            writeln!(out)?;
+        }
+        writeln!(out, "{} running, {} waiting", q["running"], q["waiting"])?;
+    }
+    Ok(0)
+}
