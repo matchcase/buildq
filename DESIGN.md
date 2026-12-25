@@ -3,7 +3,7 @@
 Copyright 2026 Sarthak Shah. Independent software available under either
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the user's choice.
 
-**Decision**  •  One Rust executable for Linux and macOS. Each submission waits in
+One Rust executable runs on Linux and macOS. Each local submission waits in
 the foreground, runs in its original directory and streams the child's output.
 A short-lived supervisor holds the running ticket. The filesystem is the queue.
 There is no service to install, socket to discover or background scheduler to
@@ -28,6 +28,13 @@ The compatibility reference is the 893-line Python CLI. Preserve its local
 protocol in both directions during rollout. Named lanes, structured queries,
 log browsing and profile-driven offloading ship together in v0.1. All
 machine-specific remote policy moves into user configuration.
+
+| Implementation question | Decision |
+| --- | --- |
+| How does an agent join the queue? | [CLI, lanes and exits](#public-contract) |
+| Which process owns a job? | [Queue protocol](#queue-protocol) and [supervision](#supervision-refusal-and-completion) |
+| How does a remote build keep its own inputs? | [Remote profiles](#remote-profiles) and [mirror isolation](#shipping-and-mirror-isolation) |
+| How do we verify compatibility and speed? | [Acceptance plan](#acceptance-plan) and [benchmark](#startup-benchmark) |
 
 ## Why this interface
 
@@ -179,18 +186,25 @@ primary path. Lane names match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Reserve
 base names across independent queues and case-only differences on folding
 filesystems.
 
-For submit, wait and cancel, try the primary lane, then
-`$XDG_RUNTIME_DIR/<lane-basename>` if set, then
-`${TMPDIR:-/tmp}/buildq-<uid>/<lane-basename>`. For the default main lane
-the latter two end in `buildq`. Create private directories (0700) and open
+For submit, wait and cancel, try the primary lane followed by the runtime
+and temporary roots. The default main lane uses this exact order.
+
+1. `~/.local/state/buildq` or the explicit `BUILDQ_STATE`
+2. `$XDG_RUNTIME_DIR/buildq` if the runtime root is set
+3. `${TMPDIR:-/tmp}/buildq-<uid>/buildq`
+
+Use the selected lane's actual basename in both fallback paths, including
+custom state names and suffixes. Create private directories (0700) and open
 `queue.lock` for append/create (0600). Probe the actual open, skip duplicate
 candidates and pin the selected directory for the whole operation. Warn on
 stderr with both paths, isolation and the `BUILDQ_STATE` remedy. If all fail,
 report the original error. A lock error or later write failure must never
-split an established queue. Under shared temporary roots verify ownership
-and private mode of the UID directory and lane. Refuse symlink substitution,
-foreign owners and nonregular lock/ticket files using directory-relative
-opens, no-follow flags and descriptor metadata.
+split an established queue. Under shared temporary roots require a private
+lane and a user-owned UID parent with no group or other write permission.
+The reference can leave a 0755 UID parent enclosing a 0700 lane. Accept that
+layout unchanged. Refuse symlink substitution, foreign owners and nonregular
+lock/ticket files using directory-relative opens, no-follow flags and
+descriptor metadata.
 
 ### Exit contract
 
@@ -203,20 +217,21 @@ opens, no-follow flags and descriptor metadata.
 | 75 | Disk refusal, quota, unavailable remote resource measurements, unreachable host, transfer failure or lost transport. |
 | 126 | Permission denied when executing or accessing required state. |
 | 127 | Executable or required local command missing. |
-| 128 + signal | Signal death or wrapper cancellation, e.g. 129 for HUP, 130 for INT, 143 for TERM. |
+| `128+sig` | Signal death or wrapper cancellation, e.g. 129 for HUP, 130 for INT, 143 for TERM. |
 
 An executed command's normal exit byte passes through unchanged, even when
 it coincides with a wrapper code. Use the diagnostic and end-record outcome
 to distinguish refusal. A signalled child returns the signal mapping.
 An explicit cancellation takes precedence over the child's trap exit or
-subsequent KILL. This follows [shell conventions](https://www.gnu.org/software/bash/manual/html_node/Exit-Status.html)
+subsequent KILL. This follows [shell conventions](https://man7.org/linux/man-pages/man1/bash.1.html#EXIT_STATUS)
 and the [unavailable and temporary failure codes](https://man.freebsd.org/cgi/man.cgi?query=sysexits&sektion=3).
 
 ## Queue protocol
 
 Use stable [`File::lock` and `File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html#method.lock).
-Their current Unix implementation uses BSD `flock`. This is an advisory
-whole-file protocol on local Unix filesystems. POSIX `fcntl` record locks have
+Their current Unix implementation uses BSD `flock` with `LOCK_EX` and
+`LOCK_EX | LOCK_NB`, respectively. This is an advisory whole-file protocol
+on local Unix filesystems. POSIX `fcntl` record locks have
 different ownership semantics. [Linux](https://man7.org/linux/man-pages/man2/flock.2.html)
 and [Darwin](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)
 share a lock across duplicated or inherited descriptors. Close the last copy
@@ -245,7 +260,7 @@ is exactly `running\n`, appended once at admission. For example, a running
 ticket can contain
 
 ```text
-{"command":"cargo","argv":["cargo","check"],"directory":"/work/sample","queued":1800000000.25,"pid":4201}
+{"command":"cargo","argv":["cargo","check"],"directory":"<cwd>","queued":1800000000.25,"pid":4201}
 running
 ```
 
@@ -253,6 +268,7 @@ Here and in history, timestamps are Unix seconds with fractional precision.
 `command` is the program name on a ticket. `pid` identifies the submitter.
 New writers add optional `pid_start` and `cancel_v1:true` fields on line one.
 Accept unknown fields and old records with just `command` and `directory`.
+Display a nonnumeric legacy ticket by its stem if no numeric ID is available.
 Keep raw argv and cwd for execution. For arbitrary Unix bytes encode the
 Python filesystem surrogate escapes on disk (`\udc80` through `\udcff`).
 Isolate this codec at the JSON string boundary, using a byte visitor for
@@ -317,8 +333,8 @@ remote queues once unless `BUILDQ_REMOTE` is set.
 
 ```text
 queue: <state> (main lane)
-#1    running   1m08s  cargo check  in /work/sample  pid 4201
-#2    waiting      4s  cargo test --lib  in /work/sample  pid 4202
+#1    running   1m08s  cargo check  in <cwd>  pid 4201
+#2    waiting      4s  cargo test --lib  in <cwd>  pid 4202
 1 running, 1 waiting
 ```
 
@@ -352,14 +368,15 @@ this observer only ends observation.
 **Cancel.** Match the same numeric union and retain the reference's directory
 matching for legacy callers. Require a selector. Report each ID, PID, command
 and directory on stderr. A match without a PID gets a warning. Return 0 on
-delivery or a concurrent disappearance, 1 for no match. Cancellation requests
-termination, it does not wait for completion.
+delivery or a concurrent disappearance, 1 for no match. Return after
+requesting termination without waiting for completion.
 
 For new tickets publish a per-ticket `<stem>.cancel` request (0600,
 exclusive create, idempotent) under the guard after rechecking the live
 inode. Both waiting submitter and detached supervisor check it at handoff,
-before spawning and at most every 250 ms while active. Treat it as SIGTERM
-and remove it when reaping. This also reaches a running build whose original
+before spawning and at intervals of at most 250 ms while active. Consume
+the request once as SIGTERM. Mutating scans also remove orphaned requests
+whose matching ticket was reaped by an older client. This reaches a build whose original
 submitter has died, without signalling a recycled PID. External signals to
 the submitter still work.
 
@@ -383,7 +400,7 @@ shell -> submitter (ticket PID, waits and relays)
 
 ### Handoff and signal handling
 
-Install INT, TERM and HUP handling before enqueue. Use `signal-hook`'s
+Install SIGINT, SIGTERM and SIGHUP handling before enqueue. Use `signal-hook`'s
 `SignalDelivery::with_pipe` over a Unix stream pair with `SignalOnly` and
 poll its read end alongside SIGCHLD notifications, control pipes and
 monotonic deadlines. Restore normal SIGCHLD reaping if initially ignored.
@@ -400,7 +417,7 @@ filesystem mutation or waiting inside handlers.
   using [`setsid`](https://man7.org/linux/man-pages/man2/setsid.2.html).
   Pass the held ticket and any required control descriptors through this
   exec only, clearing CLOEXEC in the child. Validate the inherited descriptor
-  against the ticket inode, reinstate CLOEXEC and read the immutable request
+  against the ticket inode, reinstate CLOEXEC and read line one by offset
   (including original cwd, argv and queued time) before admission. Use a
   private pipe for extra remote settings, never command-line secrets.
 - The submitter closes its duplicate **without unlocking**, switches to
@@ -477,7 +494,7 @@ start time. Accept legacy null `queued` times. The example is one complete
 record.
 
 ```json
-{"id":1,"command":["cargo","check"],"directory":"/work/sample","queued":1800000000.25,"started":1800000002.5,"ended":1800000007.75,"exit":0,"outcome":"finished"}
+{"id":1,"command":["cargo","check"],"directory":"<cwd>","queued":1800000000.25,"started":1800000002.5,"ended":1800000007.75,"exit":0,"outcome":"finished"}
 ```
 
 | Outcome | Point of completion |
@@ -558,10 +575,11 @@ in the user file. Identify the nearest enclosing `.git` directory or
 worktree file by walking parents, with cwd as the root outside Git. Ignore
 untrusted overlays, reject symlinked config files and require a private
 user-controlled trust file. Merge by profile name and then by field before
-defaults. Arrays replace rather than concatenate. Keep destinations, SSH,
-binary selection, trusted roots, extra sources and environment disclosure
-under user control. Permit repository overrides of sync exclusions, Cargo
-settings, job budgets and denied subcommands within those bounds.
+defaults. Arrays replace by default. Keep destinations, SSH, binary
+selection, trusted roots, extra sources and environment disclosure under
+user control. Permit repository overrides of Cargo settings and job budgets.
+Combine repository exclusions and denials with the user's lists so a checkout
+cannot remove a user's restrictions.
 
 **Policy.** Inspect direct cargo basenames, toolchain overrides and
 shell-word sequences including `sh -c 'cargo check && cargo run'` using
@@ -618,7 +636,10 @@ jobs on the same host. Never occupy a local slot while offloading.
    sources. A fixed `--rsync-path` invokes the same binary's internal
    `--remote-run receive` mode. It takes an exclusive flock on `M/.lock`
    before running the receiver, reports contention and holds it through
-   child exit. Limit the receiver to a new private `M/incoming/<nonce>`.
+   child exit. Keep the rsync protocol on its own stdin/stdout and print
+   diagnostics only to stderr. Reject sender mode, options that can write
+   outside staging and any destination except a new private
+   `M/incoming/<nonce>`. Abort a disconnected transfer without publishing it.
    Use `--copy-dest` against the previous tree when available for incremental
    transfer. Never hard-link mutable inputs or use unscoped `--delete`.
    Only successful transfers get a completion marker outside their tree.
@@ -664,7 +685,8 @@ end. All copies are CLOEXEC.
   and persist a single end record. No nested queue or SSH reader thread.
 - Multiplex remote stdout, stderr, diagnostics and one final exit byte on
   SSH stdout as frames (kind byte, big-endian u32 length, payload up to
-  64 KiB). Keep SSH's own stderr separate. Drain both child streams while
+  64 KiB). Protocol v1 assigns kinds 1–4 respectively. Hand off the sole
+  frame writer with the ticket. Keep SSH's own stderr separate. Drain both child streams while
   watching signals. Bound buffers and use pollable backpressure so a stalled
   reader cannot prevent cancellation. Drop broken output sinks and keep
   reaping/logging. The remote wrapper exits 0 after sending the final
@@ -768,7 +790,7 @@ buildq -- cargo build --release --locked --offline
 | Nested and observing | A same-lane wrapper execs once under the exact token. Stale tokens queue. Wait by ID, PID, relative directory, tilde and cwd. Add jobs during wait, reuse IDs, interrupt only the observer and check no-match exits. Cancel waiting and running jobs and inspect outcome, times and code. |
 | Disk and history | Inject statvfs values with reserved blocks, fractions, equality, disabled thresholds, inaccessible probes and a missing relative target. Verify refusal never runs the command. Exercise ENOSPC, log rename interruption, ordering ties, malformed history and `--last 0`. |
 | Read-only state | As an unprivileged user use read-only state, missing lock, unreadable lane, a stale file and unwritable temp roots. Compare directory entries, contents and mtimes before/after. Trace opens on Linux to exclude writes. Assert real path, reason, deterministic JSON and zero probes under `--local`. |
-| Fallback | Deny primary, then runtime, then every candidate. Check custom basenames, lane suffixes, warning text, explicit state, no fallback after admission, malicious symlinks and wrong ownership. |
+| Fallback | Deny primary, then runtime, then every candidate. Check custom basenames, lane suffixes, warning text, explicit state and no fallback after admission. Accept a safe 0755 UID parent with 0700 lane. Reject writable-by-others parents, symlinks and wrong ownership. |
 
 Use pipes or marker barriers for ordering and a monotonic test watchdog for
 hangs. The watchdog must terminate fixture groups and collect ticket,
@@ -821,10 +843,10 @@ with `true`, rotate case order, discard five warmups per case and collect
 106 successful end records including priming and warmups.
 
 For release, interleave Python and the Rust release executable, with
-identical isolated state per executable. Repeat three times and publish OS,
-CPU, toolchain, filesystem, load and raw timings with the report. Target at
-least 2× lower median and lower p95 on each warm case relative to that
-same run. Separately measure cold launch, durable logs on real storage,
+identical isolated state per executable. Repeat three times and record OS,
+CPU, toolchain, filesystem, load and raw timings with the report. Target a
+Rust median at most half the Python median and a lower p95 on each warm
+case in the same run. Separately measure cold launch, durable logs on real storage,
 100-ticket status, idle CPU and queue handoff latency under contention.
 Track clean offline build time and release size. Treat semantic or locking
 regressions as release blockers regardless of speed.
