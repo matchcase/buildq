@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main, "release/**"]
   pull_request:
   workflow_dispatch:
 
@@ -38,10 +39,17 @@ jobs:
       - name: Build release without local source paths
         run: |
           RUSTFLAGS="--remap-path-prefix=$HOME=home --remap-path-prefix=$PWD=." cargo build --release --locked
-          if LC_ALL=C grep -aFq "$HOME/" target/release/buildq; then
-            echo "Found a home directory path in the release binary" >&2
-            exit 1
-          fi
+          for needle in "$HOME/" "$PWD" "${CARGO_HOME:-$HOME/.cargo}/registry/src/"; do
+            rc=0
+            LC_ALL=C grep -aFq -- "$needle" target/release/buildq || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "Found local path in release binary: $needle" >&2
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "Path-leak scan errored (exit $rc)" >&2
+              exit 1
+            fi
+          done
       - name: Stress
         if: github.event_name == 'workflow_dispatch' && matrix.rust == 'stable'
         run: cargo test --locked --test stress -- --ignored --test-threads=1

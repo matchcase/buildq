@@ -711,8 +711,17 @@ fn streaming_preserves_inherited_status_flags_while_running() {
     let (_r1, out) = UnixStream::pair().unwrap();
     let (_r2, err) = UnixStream::pair().unwrap();
     let mask = libc::O_NONBLOCK | libc::O_APPEND | libc::O_ACCMODE;
-    let flags =
-        || [&out, &err].map(|s| unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) } & mask);
+    let flags = || {
+        [&out, &err].map(|s| {
+            let raw = unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) };
+            assert!(
+                raw >= 0,
+                "fcntl(F_GETFL) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            raw & mask
+        })
+    };
     let before = flags();
     let mut c = remote(&f).env("CHECK_FLAGS","1")
         .args(["sh","-c",r#"touch "$HOME/running"; while [ ! -e "$HOME/go" ]; do sleep .05; done; echo out; echo err >&2"#])
