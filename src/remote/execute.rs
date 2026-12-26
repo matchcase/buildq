@@ -272,7 +272,15 @@ pub fn run(req: Request, ev: &mut Events) -> Result<u8> {
         };
         let queued = (|| {
             let q = LanePaths::writable(&s, "main")?;
-            let t = queue::enqueue(&q, ev, claim.req.args(), s.cwd, true, |n| claim.bind(n))?;
+            let t = queue::enqueue(
+                &q,
+                ev,
+                claim.req.args(),
+                s.cwd,
+                true,
+                &crate::cli::RunOpts::default(),
+                |n| claim.bind(n),
+            )?;
             Ok((q, t))
         })();
         let (q, t) = match queued {

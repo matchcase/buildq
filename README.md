@@ -31,9 +31,12 @@ Put the same wrapper in each agent's project instructions. Use the same UID and 
 | `buildq -- COMMAND ...` | Run in the main lane with the caller's cwd, streams and environment. |
 | `buildq --fast -- COMMAND ...` | Use the fast lane. `--check`, `--light` and `--lane fast` share that queue. |
 | `buildq --lane link -- COMMAND ...` | Create or join an independent lane beside the base directory. |
+| `buildq --name "lint" -- COMMAND ...` | Label the job in `status`, `logs`, `--json`, `wait`, and `cancel`. |
+| `buildq --max 60 -- COMMAND ...` | Enforce a runtime cap in seconds (`exit 124`, `timed_out`). |
+| `buildq --exclusive -- COMMAND ...` | Serialize this job against all other local lanes. |
 | `buildq status --local --all --json` | Read primary queues without creating files or following fallbacks. Omit `--local` to probe configured hosts. |
-| `buildq wait .` | Wait for jobs already queued from this directory. Also accepts an ID or PID. |
-| `buildq cancel 3 --lane link` | Request termination and return immediately. A number matches every equal ID or PID. |
+| `buildq wait .` | Wait for jobs already queued from this directory. Also accepts an ID, PID, or `--name`. |
+| `buildq cancel 3 --lane link` | Request termination and return immediately. Accepts an ID, PID, or `--name`. |
 | `buildq logs --last 10 --json` | Read the newest completion records in the selected lane. IDs can be reused. |
 
 Use `--` before a reserved word or a program beginning with a dash. Everything after the first command word passes through unchanged. For multiple Cargo test filters use `buildq -- cargo test -- a b`. Put `timeout` inside the wrapper to exclude queue time.
@@ -43,11 +46,12 @@ Use `--` before a reserved word or a program beginning with a dash. Everything a
 ### What happens under load
 
 - Each lane admits its oldest live ticket. Locks survive submitter loss through a detached supervisor. A nested invocation carrying the exact running ticket bypasses its own queue.
-- Jobs run at nice 10 or lower scheduling priority. INT, TERM and HUP reach the command group. After five seconds the supervisor sends KILL to remaining members. Processes that change groups or sessions can escape.
+- Jobs run at nice 10 or lower scheduling priority. INT, TERM and HUP reach the command group. On Linux, the supervisor enables `PR_SET_CHILD_SUBREAPER` so `cancel` and `--max` timeouts also signal and reap `setsid` and double-forked descendants; after five seconds remaining processes receive KILL, and any unkillable survivors are logged and reported on stderr.
 - Use Rust `cancel` for Rust tickets. The Python reference omits `pid_start`, so Rust refuses to cancel those legacy tickets without verified process start times. Interrupt a legacy job in its original terminal. Python `cancel` can signal a reused PID.
-- The main and named lanes require 10 decimal GB free by default. Fast requires 2 GB. Below 40 GB the wrapper warns. Set `BUILDQ_MIN_FREE_GB`, `BUILDQ_FAST_MIN_FREE_GB` and `BUILDQ_WARN_FREE_GB` to tune these. A nonpositive local floor disables the check. A relative `CARGO_TARGET_DIR` is anchored at the original cwd and checked at its nearest existing ancestor.
+- The main and named lanes require 10 decimal GB free by default. Fast requires 2 GB. Below 40 GB the wrapper warns. On small Linux `tmpfs` mounts, default floors scale proportionally (`25%` floor, `50%` warning) unless explicitly overridden. Disk headroom is checked at submit time as well as launch so jobs fail immediately instead of after waiting. Set `BUILDQ_MIN_FREE_GB`, `BUILDQ_FAST_MIN_FREE_GB` and `BUILDQ_WARN_FREE_GB` to tune these. A nonpositive local floor disables the check. A relative `CARGO_TARGET_DIR` is anchored at the original cwd and checked at its nearest existing ancestor.
+- Optional `[local]` settings in `~/.config/buildq/config.toml` add machine-wide gates without hardcoding hardware assumptions: `min_mem_gb` waits for available RAM before starting any lane, `max_temp_c` (Linux sysfs hwmon/thermal, optionally scoped with `temp_sensor`) waits to cool down, and `exclusive_lanes` (e.g. `["main"]`) prevents other lanes from running concurrently with those lanes.
 
-Commands keep their exit byte. Wrapper failures use 1 for queue or I/O errors, 2 for usage or policy, 69 for unavailable remote tools, 75 for resource or transport failures, 126 for denied access, 127 for a missing executable and `128 + signal` for cancellation. Check the outcome in `logs` to distinguish a refusal from a command failure.
+Commands keep their exit byte. Wrapper failures use 1 for queue or I/O errors, 2 for usage or policy, 69 for unavailable remote tools, 75 for resource or transport failures, 124 for `--max` timeout, 126 for denied access, 127 for a missing executable and `128 + signal` for cancellation. Check the outcome in `logs` to distinguish a refusal from a command failure.
 
 ## Offload a build
 

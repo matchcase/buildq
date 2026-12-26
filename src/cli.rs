@@ -2,23 +2,36 @@ use crate::error::*;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
-const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--] COMMAND [ARG ...]
+const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--name LABEL] [--max SECONDS] [--exclusive] [--] COMMAND [ARG ...]
        buildq --remote PROFILE [--] COMMAND [ARG ...]
        buildq status [--local] [--all | --lane NAME] [--json]
-       buildq wait [ID|PID|DIRECTORY] [--lane NAME]
-       buildq cancel ID|PID [--lane NAME]
+       buildq wait [ID|PID|NAME|DIRECTORY] [--lane NAME]
+       buildq cancel ID|PID|NAME [--lane NAME]
        buildq logs [--last N] [--json] [--lane NAME]
 
 Run one foreground command per lane in FIFO order. Use -- before a
 reserved word or dash-prefixed program. The fast aliases share one lane.
+--name labels a job in status, logs, wait, and cancel. --max enforces a
+runtime limit in seconds (exit 124). --exclusive serializes across lanes.
 Wait observes the initial matches (default cwd). Cancel requests TERM.
 Status is read-only. Use --local to skip remote probes.
 Tickets and logs store arguments and paths verbatim. Keep secrets off
 the command line. Remote sync can include ignored files.
 Use -h or --help for help and --version for the version.";
+#[derive(Debug, Default, Clone)]
+pub struct RunOpts {
+    pub name: Option<String>,
+    pub max_seconds: Option<u64>,
+    pub exclusive: bool,
+}
+impl RunOpts {
+    pub fn has_local_only(&self) -> bool {
+        self.name.is_some() || self.max_seconds.is_some() || self.exclusive
+    }
+}
 pub enum Action {
     Print(&'static str),
-    Run(Vec<OsString>, Option<String>),
+    Run(Vec<OsString>, Option<String>, RunOpts),
     Status { local: bool, all: bool, json: bool },
     Wait(Option<OsString>),
     Cancel(OsString),
@@ -34,16 +47,19 @@ pub fn name(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
+fn label_ok(v: &str) -> bool {
+    !v.is_empty() && v.chars().count() <= 120 && !v.chars().any(char::is_control)
+}
 fn help(verb: &str) -> Action {
     Action::Print(match verb {
         "status" => {
             "Usage: buildq status [--local] [--json] [--lane NAME | --all]\nUse --local to skip remote probes."
         }
         "wait" => {
-            "Usage: buildq wait [ID|PID|DIRECTORY] [--lane NAME]\nWait for current matches. Defaults to cwd."
+            "Usage: buildq wait [ID|PID|NAME|DIRECTORY] [--lane NAME]\nWait for current matches. Defaults to cwd."
         }
         "cancel" => {
-            "Usage: buildq cancel ID|PID [--lane NAME]\nRequest termination without waiting."
+            "Usage: buildq cancel ID|PID|NAME [--lane NAME]\nRequest termination without waiting."
         }
         "logs" => {
             "Usage: buildq logs [--last N] [--json] [--lane NAME]\nNewest completion records first."
@@ -54,6 +70,7 @@ fn help(verb: &str) -> Action {
 pub fn parse(args: Vec<OsString>) -> Result<Cli> {
     let mut lane = None;
     let mut remote = None;
+    let mut opts = RunOpts::default();
     let mut verb = "";
     let (mut json, mut all, mut local) = (false, false, false);
     let mut last = None;
@@ -61,6 +78,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
     let mut it = args.into_iter();
     let action = loop {
         let Some(arg) = it.next() else {
+            if opts.has_local_only() {
+                return Err(usage("--name, --max, and --exclusive apply only to runs"));
+            }
             break match verb {
                 "status" => Action::Status { local, all, json },
                 "logs" => Action::Logs { last, json },
@@ -80,7 +100,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
         match word {
             "-h" | "--help" => break help(verb),
             "--version" | "-V" if verb.is_empty() => {
-                break Action::Print(concat!("buildq ", env!("CARGO_PKG_VERSION")));
+                break Action::Print(concat!("buildq ", env!("BUILDQ_VERSION")));
             }
             "--lane" | "--fast" | "--light" | "--check" => {
                 let n = if word == "--lane" {
@@ -94,8 +114,34 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
             }
             "--remote" if verb.is_empty() => {
                 let p = value()?;
-                if !name(&p) || remote.replace(p).is_some() || lane.is_some() {
+                if !name(&p)
+                    || remote.replace(p).is_some()
+                    || lane.is_some()
+                    || opts.has_local_only()
+                {
                     return Err(usage("invalid or conflicting remote profile"));
+                }
+            }
+            "--name" if verb.is_empty() && remote.is_none() => {
+                let v = value()?;
+                if !label_ok(&v) || opts.name.replace(v).is_some() {
+                    return Err(usage("invalid or duplicate --name"));
+                }
+            }
+            "--max" if verb.is_empty() && remote.is_none() => {
+                let v = value()?;
+                let secs = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| v.bytes().all(|c| c.is_ascii_digit()) && (1..=86_400).contains(&n))
+                    .ok_or_else(|| usage("expected --max seconds in 1..=86400"))?;
+                if opts.max_seconds.replace(secs).is_some() {
+                    return Err(usage("duplicate --max"));
+                }
+            }
+            "--exclusive" if verb.is_empty() && remote.is_none() => {
+                if std::mem::replace(&mut opts.exclusive, true) {
+                    return Err(usage("duplicate --exclusive"));
                 }
             }
             "--all" if verb == "status" && lane.is_none() => all = true,
@@ -115,7 +161,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
                 if command.is_empty() {
                     return Err(usage(HELP));
                 }
-                break Action::Run(command, remote);
+                break Action::Run(command, remote, opts);
             }
             _ if arg.as_bytes().starts_with(b"-") => {
                 return Err(usage(format!(
@@ -129,10 +175,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
                     "wait" => "wait",
                     "logs" => "logs",
                     "cancel" => "cancel",
-                    _ => break Action::Run(std::iter::once(arg).chain(it).collect(), remote),
+                    _ => {
+                        break Action::Run(std::iter::once(arg).chain(it).collect(), remote, opts);
+                    }
                 };
                 if remote.is_some() {
                     return Err(usage("use --remote PROFILE -- COMMAND"));
+                }
+                if opts.has_local_only() {
+                    return Err(usage("--name, --max, and --exclusive apply only to runs"));
                 }
             }
             _ if matches!(verb, "wait" | "cancel") && selector.is_none() => selector = Some(arg),
@@ -232,9 +283,13 @@ pub fn status(rows: Vec<serde_json::Value>, json: bool) -> Result<u8> {
             } else {
                 command(&args, 140)
             };
+            let label = j["name"]
+                .as_str()
+                .map(|s| format!("[{}] ", safe(s)))
+                .unwrap_or_default();
             write!(
                 out,
-                "#{id:<4} {:7} {:>7}  {cmd}  in {}",
+                "#{id:<4} {:7} {:>7}  {label}{cmd}  in {}",
                 clean(&j["state"]),
                 crate::logs::age(j["age_seconds"].as_f64().unwrap_or(0.)),
                 clean(&j["directory"])

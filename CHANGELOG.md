@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Embed short Git commit hash and commit date in `buildq --version` when built from a checkout (with clean version-only fallback for crates.io / source tarballs).
+- On Linux, adopt descendants with `PR_SET_CHILD_SUBREAPER` in the supervisor so `cancel` and `--max` timeouts also terminate `setsid` and double-forked descendants, and log/warn if any descendants still survive escalation.
+- Add optional `[local]` machine-wide configuration gates in `config.toml` (`min_mem_gb`, `max_temp_c`, `temp_sensor`, `exclusive_lanes`) plus per-job `--exclusive` cross-lane serialization.
+- Add `--name LABEL` to label jobs in `status`, `logs`, `--json`, `wait`, and `cancel`, and `--max SECONDS` to enforce a runtime cap (`exit 124`, `timed_out`).
+- Pre-check local disk headroom before queueing so jobs fail immediately instead of after a long wait, and cap default floors proportionally on small Linux `tmpfs` mounts unless explicitly overridden.
+
 ## 0.1.0 · 2026-12-25
 
 First standalone Rust release for Linux and macOS.

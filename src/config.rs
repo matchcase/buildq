@@ -84,10 +84,45 @@ pub const MANDATORY: [&str; 11] = [
     "id_rsa",
     "id_ed25519",
 ];
+#[derive(Deserialize, Debug, Default, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    pub min_mem_gb: Option<f64>,
+    pub max_temp_c: Option<f64>,
+    pub temp_sensor: Option<String>,
+    pub exclusive_lanes: Vec<String>,
+}
+impl LocalConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(v) = self.min_mem_gb
+            && (!v.is_finite() || v < 0.)
+        {
+            return Err(usage("invalid [local] min_mem_gb"));
+        }
+        if let Some(v) = self.max_temp_c
+            && (!v.is_finite() || !(20.0..=120.0).contains(&v))
+        {
+            return Err(usage("invalid [local] max_temp_c (expected 20..=120)"));
+        }
+        if let Some(s) = &self.temp_sensor
+            && (s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+        {
+            return Err(usage("invalid [local] temp_sensor"));
+        }
+        if self.exclusive_lanes.iter().any(|l| !crate::cli::name(l)) {
+            return Err(usage("invalid lane name in [local] exclusive_lanes"));
+        }
+        Ok(())
+    }
+    pub fn is_exclusive(&self, lane: &str) -> bool {
+        self.exclusive_lanes.iter().any(|l| l == lane)
+    }
+}
 #[derive(Deserialize, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 struct User {
     trusted_repos: Vec<PathBuf>,
+    local: LocalConfig,
     remotes: BTreeMap<String, Profile>,
 }
 #[derive(Deserialize, Debug, Default)]
@@ -365,7 +400,7 @@ fn load<T: serde::de::DeserializeOwned + Default>(
         Some(f),
     ))
 }
-pub fn profiles(s: &Settings) -> Result<BTreeMap<String, Profile>> {
+fn user_config_path(s: &Settings) -> Result<(PathBuf, bool)> {
     let explicit = var("BUILDQ_CONFIG");
     let p = if let Some(v) = &explicit {
         s.cwd.join(v)
@@ -382,7 +417,18 @@ pub fn profiles(s: &Settings) -> Result<BTreeMap<String, Profile>> {
         }
         .join("buildq/config.toml")
     };
-    let (mut u, file) = load::<User>(&p, explicit.is_some())?;
+    Ok((p, explicit.is_some()))
+}
+pub fn local(s: &Settings) -> Result<LocalConfig> {
+    let (p, _) = user_config_path(s)?;
+    let (u, _) = load::<User>(&p, false)?;
+    u.local.validate()?;
+    Ok(u.local)
+}
+pub fn profiles(s: &Settings) -> Result<BTreeMap<String, Profile>> {
+    let (p, explicit) = user_config_path(s)?;
+    let (mut u, file) = load::<User>(&p, explicit)?;
+    u.local.validate()?;
     if !u.trusted_repos.is_empty() {
         let m = file.unwrap().metadata()?;
         if m.uid() != uid() || m.mode() & 0o077 != 0 {

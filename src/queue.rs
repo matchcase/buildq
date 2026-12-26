@@ -115,6 +115,12 @@ struct Record {
     pid_start: Option<u64>,
     queued: Option<f64>,
     started: Option<f64>,
+    #[serde(default, rename = "name")]
+    label: Option<String>,
+    #[serde(default)]
+    max_seconds: Option<u64>,
+    #[serde(default)]
+    exclusive: bool,
     #[serde(default)]
     cancel_v1: bool,
 }
@@ -163,7 +169,7 @@ fn read(f: &File) -> io::Result<(Record, bool)> {
 }
 impl Job {
     fn cmd(&self) -> String {
-        match &self.r.argv {
+        let base = match &self.r.argv {
             Some(a) if !a.is_empty() => cli::command(a, 100),
             _ => self
                 .r
@@ -176,6 +182,10 @@ impl Job {
                         .collect()
                 })
                 .unwrap_or_default(),
+        };
+        match &self.r.label {
+            Some(l) => format!("[{}] {base}", cli::safe(l)),
+            None => base,
         }
     }
     fn directory(&self) -> String {
@@ -210,6 +220,15 @@ impl Job {
         }
         if let Some(w) = &self.r.directory {
             logs::public(&mut v, "directory", &w.0)
+        }
+        if let Some(l) = &self.r.label {
+            v["name"] = json!(l)
+        }
+        if let Some(m) = self.r.max_seconds {
+            v["max_seconds"] = json!(m)
+        }
+        if self.r.exclusive {
+            v["exclusive"] = json!(true)
         }
         v
     }
@@ -305,6 +324,9 @@ pub struct Ticket {
     pub queued: f64,
     pub started: Option<f64>,
     pub ahead: usize,
+    pub label: Option<String>,
+    pub max_seconds: Option<u64>,
+    pub exclusive: bool,
 }
 impl Ticket {
     pub fn recover(file: File, name: String, ahead: usize) -> Result<Self> {
@@ -326,6 +348,9 @@ impl Ticket {
             queued: r.queued.ok_or_else(|| fail("missing time"))?,
             started: None,
             ahead,
+            label: r.label,
+            max_seconds: r.max_seconds,
+            exclusive: r.exclusive,
         })
     }
     pub fn stem(&self) -> &str {
@@ -380,6 +405,9 @@ impl Ticket {
         Ok(())
     }
     pub fn finish(&self, q: &LanePaths, ev: &Events, code: u8, outcome: &str) {
+        self.finish_with(q, ev, code, outcome, 0)
+    }
+    pub fn finish_with(&self, q: &LanePaths, ev: &Events, code: u8, outcome: &str, survivors: u32) {
         if let Err(e) = (logs::Completion {
             id: number(self.name.as_ref()).unwrap(),
             command: &self.argv,
@@ -388,6 +416,8 @@ impl Ticket {
             started: self.started,
             exit: code,
             outcome,
+            name: self.label.as_deref(),
+            survivors,
             truncated: ev.truncated,
         })
         .write(&q.dir, self.stem())
@@ -417,6 +447,7 @@ pub fn enqueue(
     argv: Vec<OsString>,
     cwd: PathBuf,
     remote: bool,
+    opts: &cli::RunOpts,
     bind: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Ticket> {
     let guard = q.guard(ev)?;
@@ -445,9 +476,19 @@ pub fn enqueue(
     file.try_lock().map_err(|e| fail(e.to_string()))?;
     let queued = now();
     let pid = std::process::id() as i32;
+    let mut extras = String::new();
+    if let Some(l) = &opts.name {
+        extras.push_str(&format!(",\"name\":{}", serde_json::to_string(l)?));
+    }
+    if let Some(m) = opts.max_seconds {
+        extras.push_str(&format!(",\"max_seconds\":{m}"));
+    }
+    if opts.exclusive {
+        extras.push_str(",\"exclusive\":true");
+    }
     writeln!(
         file,
-        "{{\"command\":{},\"argv\":{},\"directory\":{},\"queued\":{queued},\"pid\":{pid},\"pid_start\":{},\"cancel_v1\":true}}",
+        "{{\"command\":{},\"argv\":{},\"directory\":{},\"queued\":{queued},\"pid\":{pid},\"pid_start\":{},\"cancel_v1\":true{extras}}}",
         logs::encoded(&argv[0]),
         logs::array(&argv),
         logs::encoded(cwd.as_os_str()),
@@ -462,6 +503,9 @@ pub fn enqueue(
         queued,
         started: None,
         ahead: jobs.len(),
+        label: opts.name.clone(),
+        max_seconds: opts.max_seconds,
+        exclusive: opts.exclusive,
     };
     let bound = bind(&t.name);
     drop(guard);
@@ -554,13 +598,15 @@ pub fn snapshots(s: &Settings, lane: &str, all: bool, ev: &mut Events) -> Result
 }
 
 fn matches(j: &Job, selector: &OsStr) -> bool {
-    if let Some(s) = selector.to_str()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && !s.is_empty()
-    {
-        return s
-            .parse::<u128>()
-            .is_ok_and(|n| j.id == Some(n) || j.r.pid.is_some_and(|p| p > 0 && p as u128 == n));
+    if let Some(s) = selector.to_str() {
+        if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+            return s.parse::<u128>().is_ok_and(|n| {
+                j.id == Some(n) || j.r.pid.is_some_and(|p| p > 0 && p as u128 == n)
+            });
+        }
+        if j.r.label.as_deref() == Some(s) {
+            return true;
+        }
     }
     let path = Path::new(selector);
     let expanded = path

@@ -188,13 +188,14 @@ pub fn mask(block: bool) -> io::Result<()> {
 }
 
 use crate::{
-    config::Settings,
-    disk::Gate,
+    cli,
+    config::{self, Settings},
+    disk::{self, Gate},
     logs,
     queue::{self, LanePaths, Ticket},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     ffi::{CString, OsStr, OsString},
     io::Read,
@@ -474,6 +475,101 @@ pub fn send(pid: i32, sig: i32) {
         }
     }
 }
+#[cfg(target_os = "linux")]
+fn set_subreaper() {
+    // Best-effort adoption of orphaned descendants (including setsid children)
+    // so cancellation can signal and reap the entire job tree.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn set_subreaper() {}
+
+#[cfg(target_os = "linux")]
+fn scan_tree(root: i32, leader: i32) -> (Vec<i32>, Vec<i32>) {
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut state: HashMap<i32, char> = HashMap::new();
+    let mut in_group = Vec::new();
+    let mut direct_zombies = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pid <= 1 || pid == root {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, tail)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut parts = tail.split_whitespace();
+            let Some(st) = parts.next().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            let Some(ppid) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            let pgrp = parts.next().and_then(|s| s.parse::<i32>().ok());
+            if ppid == root && pid != leader && matches!(st, 'Z' | 'X') {
+                direct_zombies.push(pid);
+            }
+            if leader > 1 && pid != leader && pgrp == Some(leader) && !matches!(st, 'Z' | 'X') {
+                in_group.push(pid);
+            }
+            children.entry(ppid).or_default().push(pid);
+            state.insert(pid, st);
+        }
+    }
+    let mut live = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = HashSet::from([root]);
+    while let Some(p) = stack.pop() {
+        if let Some(kids) = children.get(&p) {
+            for &k in kids {
+                if seen.insert(k) {
+                    stack.push(k);
+                    if k != leader && !matches!(state.get(&k), Some('Z' | 'X')) {
+                        live.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for p in in_group {
+        if seen.insert(p) {
+            live.push(p);
+        }
+    }
+    (live, direct_zombies)
+}
+#[cfg(target_os = "linux")]
+fn reap_non_leader(zombies: &[i32]) {
+    let mut st = 0;
+    for &p in zombies {
+        unsafe {
+            libc::waitpid(p, &mut st, libc::WNOHANG);
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn reap_all_remaining() {
+    let mut st = 0;
+    while unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) } > 0 {}
+}
+#[cfg(not(target_os = "linux"))]
+fn group_alive(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
 pub enum Mode {
     Relay,
     Group,
@@ -529,6 +625,163 @@ pub fn monitor(
     let status = reap(pid)?;
     Ok(ev.signal.map_or(status, |s| 128 + s as u8))
 }
+pub struct GroupOutcome {
+    pub code: u8,
+    pub timed_out: bool,
+    pub survivors: u32,
+}
+fn monitor_group(ev: &mut Events, pid: i32, max_runtime: Option<Duration>) -> Result<GroupOutcome> {
+    let me = std::process::id() as i32;
+    let runtime_deadline = max_runtime.map(|d| Instant::now() + d);
+    let mut deadline: Option<Instant> = None;
+    let mut timed_out = false;
+    let mut signaled: HashSet<i32> = HashSet::new();
+    let mut last_sig = SIGTERM;
+    loop {
+        ev.pump(0, &mut []);
+        for (i, sig) in CANCEL.iter().enumerate() {
+            if !std::mem::take(&mut ev.pending[i]) {
+                continue;
+            }
+            last_sig = *sig;
+            send(-pid, *sig);
+            #[cfg(target_os = "linux")]
+            {
+                let (live, zombies) = scan_tree(me, pid);
+                reap_non_leader(&zombies);
+                for p in live {
+                    send(p, *sig);
+                    signaled.insert(p);
+                }
+            }
+            deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+        }
+        let now = Instant::now();
+        if !timed_out && runtime_deadline.is_some_and(|rd| now >= rd) {
+            timed_out = true;
+            warn(format!(
+                "reached --max {}s limit; terminating job",
+                max_runtime.unwrap().as_secs()
+            ));
+            last_sig = SIGTERM;
+            send(-pid, SIGTERM);
+            #[cfg(target_os = "linux")]
+            {
+                let (live, zombies) = scan_tree(me, pid);
+                reap_non_leader(&zombies);
+                for p in live {
+                    send(p, SIGTERM);
+                    signaled.insert(p);
+                }
+            }
+            deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+        }
+        let exited = done(pid)?;
+        ev.pump(0, &mut []);
+        let now = Instant::now();
+        if deadline.is_some_and(|end| now >= end) {
+            send(-pid, libc::SIGKILL);
+            #[cfg(target_os = "linux")]
+            {
+                let settle = Instant::now() + Duration::from_millis(250);
+                loop {
+                    let (live, zombies) = scan_tree(me, pid);
+                    reap_non_leader(&zombies);
+                    for &p in &live {
+                        send(p, libc::SIGKILL);
+                    }
+                    if live.is_empty() {
+                        break;
+                    }
+                    if Instant::now() >= settle {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            break;
+        }
+        let pending = ev.pending.iter().any(|&s| s);
+        if exited && !pending {
+            if deadline.is_none() {
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let (live, zombies) = scan_tree(me, pid);
+                reap_non_leader(&zombies);
+                for &p in &live {
+                    if signaled.insert(p) {
+                        send(p, last_sig);
+                    }
+                }
+                if live.is_empty() {
+                    break;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if !group_alive(pid) {
+                break;
+            }
+        } else if deadline.is_some() {
+            #[cfg(target_os = "linux")]
+            {
+                let (live, zombies) = scan_tree(me, pid);
+                reap_non_leader(&zombies);
+                for &p in &live {
+                    if signaled.insert(p) {
+                        send(p, last_sig);
+                    }
+                }
+            }
+        }
+        let next_limit = match (deadline, (!timed_out).then_some(runtime_deadline).flatten()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let ms = if pending {
+            0
+        } else {
+            next_limit.map_or(250, |end| {
+                end.saturating_duration_since(now).as_millis().clamp(1, 250) as i32
+            })
+        };
+        idle(ev, ms);
+    }
+    let status = reap(pid)?;
+    #[cfg(target_os = "linux")]
+    let survivors = if deadline.is_some() {
+        reap_all_remaining();
+        let (live, zombies) = scan_tree(me, -1);
+        reap_non_leader(&zombies);
+        let n = live.len() as u32;
+        if n > 0 {
+            warn(format!(
+                "{n} descendant process(es) still running after cancel"
+            ));
+        }
+        n
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "linux"))]
+    let survivors = {
+        let _ = (&me, &mut signaled, last_sig);
+        0
+    };
+    let code = if let Some(s) = ev.signal {
+        128 + s as u8
+    } else if timed_out {
+        124
+    } else {
+        status
+    };
+    Ok(GroupOutcome {
+        code,
+        timed_out,
+        survivors,
+    })
+}
 pub fn idle(ev: &mut Events, ms: i32) {
     ev.pump(ms, &mut [])
 }
@@ -547,10 +800,75 @@ pub fn priority(floor: i32) -> Result<i32> {
         Ok(target)
     }
 }
-pub fn submit(s: &Settings, lane: &str, a: Vec<OsString>, ev: &mut Events) -> Result<u8> {
-    Gate::new(lane)?;
+fn acquire_exec_lock(
+    q: &LanePaths,
+    s: &Settings,
+    exclusive: bool,
+    ev: &mut Events,
+) -> Result<Option<File>> {
+    let base_name = s
+        .base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "buildq".into());
+    let lock_name = format!("{base_name}.run.lock");
+    let file = match q
+        .path
+        .parent()
+        .map(|p| Dir::open(p, true).and_then(|d| d.lockfile(&lock_name)))
+    {
+        Some(Ok(f)) => f,
+        Some(Err(e)) => {
+            if exclusive {
+                warn(format!("cannot open cross-lane execution lock: {e}"));
+            }
+            return Ok(None);
+        }
+        None => return Ok(None),
+    };
+    let poll_ms = if q.lane == "fast" { 50 } else { 150 };
+    let mut warned = false;
+    loop {
+        ev.check()?;
+        let res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match res {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                if !warned {
+                    warn(if exclusive {
+                        "waiting for active jobs in other lanes (exclusive)"
+                    } else {
+                        "waiting for exclusive job in another lane"
+                    });
+                    warned = true;
+                }
+                ev.sleep(poll_ms)?;
+            }
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+pub fn submit(
+    s: &Settings,
+    lane: &str,
+    a: Vec<OsString>,
+    opts: cli::RunOpts,
+    ev: &mut Events,
+) -> Result<u8> {
+    let gate = Gate::new(lane)?;
+    let _ = config::local(s)?;
     let q = LanePaths::writable(s, lane)?;
-    let t = queue::enqueue(&q, ev, a, s.cwd.clone(), s.remote, |_| Ok(()))?;
+    let t = queue::enqueue(&q, ev, a, s.cwd.clone(), s.remote, &opts, |_| Ok(()))?;
+    if let Err(e) = gate.check(s) {
+        t.finish(&q, ev, e.0, "refused-disk");
+        let _ = q.dir.remove(&t.name, false);
+        return Err(e);
+    }
     handoff(q, t, ev, None)
 }
 use crate::remote::{self, Claim, stream};
@@ -752,6 +1070,7 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
             Err(e) => stream::finish(t.abort(&q, ev, e)),
         };
     }
+    set_subreaper();
     if let Err(e) = t.promote(&q, ev) {
         return Ok(t.abort(&q, ev, e));
     }
@@ -762,19 +1081,35 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
         ))
     }
     let mut outcome = "finished";
+    let mut survivors = 0;
     let result = (|| {
         priority(10)?;
-        if let Err(e) = Gate::new(&q.lane)?.check(&Settings::new()?) {
+        let settings = Settings::new()?;
+        let local_cfg = config::local(&settings)?;
+        let exclusive = t.exclusive || local_cfg.is_exclusive(&q.lane);
+        let _exec_lock = acquire_exec_lock(&q, &settings, exclusive, ev)?;
+        if let Err(e) = Gate::new(&q.lane)?.check(&settings) {
             outcome = "refused-disk";
             return Err(e);
+        }
+        if let Some(mem) = local_cfg.min_mem_gb {
+            disk::memory_poll(mem, 2_000, ev)?;
+        }
+        if let Some(max_c) = local_cfg.max_temp_c {
+            disk::temperature(max_c, local_cfg.temp_sensor.as_deref(), ev)?;
         }
         let mut env: Env = env::vars_os().collect();
         env.insert("BUILDQ_ACTIVE_JOB".into(), t.name.clone().into());
         let pid = spawn(ev, &t.argv, &env, [-1; 3], &[])?;
-        monitor(ev, pid, Mode::Group, idle)
+        let res = monitor_group(ev, pid, t.max_seconds.map(Duration::from_secs))?;
+        survivors = res.survivors;
+        if res.timed_out && ev.signal.is_none() {
+            outcome = "timed_out";
+        }
+        Ok(res.code)
     })();
     let code = result.unwrap_or_else(Error::report);
-    t.finish(&q, ev, code, outcome);
+    t.finish_with(&q, ev, code, outcome, survivors);
     Ok(code)
 }
 

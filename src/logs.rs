@@ -108,6 +108,10 @@ struct EndRecord {
     exit: u8,
     outcome: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    survivors: u32,
+    #[serde(default)]
     output_truncated: bool,
 }
 impl EndRecord {
@@ -115,6 +119,12 @@ impl EndRecord {
         let mut v = json!({"id":self.id,"queued":self.queued,"started":self.started,"ended":self.ended,"exit":self.exit,"outcome":self.outcome});
         arguments(&mut v, "command", &self.command);
         public(&mut v, "directory", &self.directory.0);
+        if let Some(n) = &self.name {
+            v["name"] = json!(n)
+        }
+        if self.survivors > 0 {
+            v["survivors"] = json!(self.survivors)
+        }
         if self.output_truncated {
             v["output_truncated"] = json!(true)
         }
@@ -129,6 +139,8 @@ pub struct Completion<'a> {
     pub started: Option<f64>,
     pub exit: u8,
     pub outcome: &'a str,
+    pub name: Option<&'a str>,
+    pub survivors: u32,
     pub truncated: bool,
 }
 impl Completion<'_> {
@@ -140,6 +152,12 @@ impl Completion<'_> {
         }
         let dir = lane.dir("logs", false)?;
         let mut v = json!({"queued":self.queued,"started":self.started,"ended":now(),"exit":self.exit,"outcome":self.outcome});
+        if let Some(n) = self.name {
+            v["name"] = json!(n)
+        }
+        if self.survivors > 0 {
+            v["survivors"] = json!(self.survivors)
+        }
         if self.truncated {
             v["output_truncated"] = json!(true)
         }
@@ -216,9 +234,19 @@ pub fn show(settings: &Settings, lane: &str, last: Option<usize>, json: bool) ->
                 .started
                 .map(|s| age(r.ended - s))
                 .unwrap_or_else(|| "-".into());
+            let label = r
+                .name
+                .as_deref()
+                .map(|s| format!("[{}] ", cli::safe(s)))
+                .unwrap_or_default();
+            let surv = if r.survivors > 0 {
+                format!("  survivors={}", r.survivors)
+            } else {
+                String::new()
+            };
             writeln!(
                 io::stdout(),
-                "#{} {} exit {}  wait {wait} run {run}  {}  in {}",
+                "#{} {} exit {}  wait {wait} run {run}  {label}{}  in {}{surv}",
                 r.id,
                 cli::safe(&r.outcome),
                 r.exit,

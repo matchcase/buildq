@@ -31,7 +31,7 @@ fn run() -> Result<u8> {
         println!("{s}");
         return Ok(0);
     }
-    if let Action::Run(a, _) = &cli.action {
+    if let Action::Run(a, _, _) = &cli.action {
         cargo_guard::check(a)?
     }
     if lane == "fast" {
@@ -41,8 +41,8 @@ fn run() -> Result<u8> {
     let ev = &mut supervise::Events::new()?;
     match cli.action {
         Action::Print(_) => unreachable!(),
-        Action::Run(a, None) => supervise::submit(&s, lane, a, ev),
-        Action::Run(a, Some(p)) => {
+        Action::Run(a, None, opts) => supervise::submit(&s, lane, a, opts, ev),
+        Action::Run(a, Some(p), _) => {
             remote::stream::enable_diagnostics();
             remote::submit(&s, &p, a, ev)
         }

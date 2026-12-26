@@ -26,3 +26,11 @@ auto_merge_deps = true
 deps = true
 wishes = true
 wishes_per_run = 1
+
+[[wish]]
+id = 1
+title = "Optional within-lane fairness for multi-agent queues (directory round-robin or bounded short-job priority)"
+detail = "When many agents submit mixed-length jobs into a single lane, strict FIFO can cause head-of-line blocking for short jobs. Consider an optional opt-in fairness policy (e.g., round-robin by working directory or bounded pass-over for --max jobs) while preserving safe mixed-version queue compatibility."
+priority = "normal"
+status = "open"
+added = "2026-12-26"

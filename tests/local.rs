@@ -582,3 +582,256 @@ fn only_object_tickets_and_normalized_sparse_status() {
     );
     assert!(f.status()["admission_error"].is_null());
 }
+
+#[test]
+fn version_and_cli_validation_for_new_flags() {
+    let f = Fixture::new();
+    let v = String::from_utf8(f.run(&["--version"], 0).stdout).unwrap();
+    assert!(v.starts_with("buildq "), "{v}");
+    for bad in [
+        vec!["--name", "", "true"],
+        vec!["--name", "a\nb", "true"],
+        vec!["--name", "x", "status"],
+        vec!["--remote", "p", "--name", "x", "true"],
+        vec!["--name", "x", "--remote", "p", "true"],
+        vec!["--max", "0", "true"],
+        vec!["--max", "-5", "true"],
+        vec!["--max", "999999", "true"],
+        vec!["--max", "abc", "true"],
+        vec!["--max", "10", "--max", "20", "true"],
+        vec!["--remote", "p", "--max", "10", "true"],
+        vec!["--exclusive", "--exclusive", "true"],
+        vec!["--remote", "p", "--exclusive", "true"],
+        vec!["--exclusive", "status"],
+    ] {
+        f.run(&bad, 2);
+    }
+    assert!(!f.path("queue").exists());
+}
+
+#[test]
+fn named_jobs_wait_and_cancel() {
+    let f = Fixture::new();
+    let mut head = f
+        .cmd()
+        .args([
+            "--name",
+            "walk: door film",
+            "--",
+            "sh",
+            "-c",
+            "touch ready; while ! test -e go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ready");
+
+    let text = String::from_utf8(f.run(&["status", "--local"], 0).stdout).unwrap();
+    assert!(text.contains("[walk: door film]"), "{text}");
+    assert_eq!(f.status()["jobs"][0]["name"], "walk: door film");
+
+    let mut wait = f.cmd().args(["wait", "walk: door film"]).spawn().unwrap();
+    let mut second = f
+        .cmd()
+        .args(["--name", "cancel-me", "--", "touch", "never"])
+        .spawn()
+        .unwrap();
+    until(|| f.status()["waiting"] == 1);
+    f.run(&["cancel", "cancel-me"], 0);
+    assert_eq!(second.wait().unwrap().code(), Some(143));
+    assert!(!f.path("work/never").exists());
+    assert!(wait.try_wait().unwrap().is_none());
+
+    f.write("work/go", "");
+    assert!(head.wait().unwrap().success());
+    assert!(wait.wait().unwrap().success());
+
+    let log_text = String::from_utf8(f.run(&["logs", "--last", "2"], 0).stdout).unwrap();
+    assert!(log_text.contains("[walk: door film]"), "{log_text}");
+    assert!(log_text.contains("[cancel-me]"), "{log_text}");
+    let log_json = f.json(&["logs", "--last", "2", "--json"]);
+    assert!(
+        log_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["name"] == "walk: door film")
+    );
+}
+
+#[test]
+fn max_runtime_enforces_timeout() {
+    let f = Fixture::new();
+    let start = Instant::now();
+    f.run(&["--max", "1", "--", "sleep", "30"], 124);
+    assert!(start.elapsed().as_secs() < 5);
+    let logs = f.json(&["logs", "--last", "1", "--json"]);
+    assert_eq!(logs[0]["outcome"], "timed_out");
+    assert_eq!(logs[0]["exit"], 124);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_kills_setsid_descendants() {
+    let f = Fixture::new();
+    // Exact repro of papercut #145: a grandchild calls setsid() to leave the job's process group.
+    let mut job = f
+        .cmd()
+        .args([
+            "--lane",
+            "probe",
+            "--",
+            "sh",
+            "-c",
+            "setsid sh -c 'echo $$ > escaped; exec sleep 40' & sleep 40 & wait",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.wait("work/escaped");
+    let escaped_pid: i32 = fs::read_to_string(f.path("work/escaped"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(escaped_pid, 0) }, 0);
+
+    let pid_gone = |pid: i32| {
+        let dead = unsafe { libc::kill(pid, 0) != 0 };
+        dead || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|v| v.contains(") Z "))
+    };
+    f.run(&["cancel", "1", "--lane", "probe"], 0);
+    assert_eq!(job.wait().unwrap().code(), Some(143));
+    until(|| pid_gone(escaped_pid));
+    let logs = f.json(&["logs", "--lane", "probe", "--last", "1", "--json"]);
+    assert_eq!(logs[0]["exit"], 143);
+    assert!(logs[0].get("survivors").is_none());
+
+    // Variant 2: setsid child also traps SIGTERM and requires 5s SIGKILL escalation.
+    let mut stubborn = f
+        .cmd()
+        .args([
+            "--lane",
+            "probe",
+            "--",
+            "sh",
+            "-c",
+            "setsid sh -c 'trap \"\" TERM; echo $$ > stubborn; exec sleep 40' & sleep 40 & wait",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.wait("work/stubborn");
+    let stubborn_pid: i32 = fs::read_to_string(f.path("work/stubborn"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    f.run(&["cancel", "1", "--lane", "probe"], 0);
+    assert_eq!(stubborn.wait().unwrap().code(), Some(143));
+    until(|| pid_gone(stubborn_pid));
+}
+
+#[test]
+fn exclusive_and_local_config_gates() {
+    let f = Fixture::new();
+    // 1. Invalid [local] config fails closed before creating state.
+    f.write("config", "[local]\nmax_temp_c = 5\n");
+    f.chmod("config", 0o600);
+    f.run(&["true"], 2);
+    assert!(!f.path("queue").exists());
+
+    // 2. exclusive_lanes = ["main"] serializes --fast behind main.
+    f.write("config", "[local]\nexclusive_lanes = [\"main\"]\n");
+    f.chmod("config", 0o600);
+    let mut main_job = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "touch main_ready; while ! test -e main_go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/main_ready");
+    let mut fast_job = f
+        .cmd()
+        .args(["--fast", "--", "touch", "fast_ran"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert!(!f.path("work/fast_ran").exists());
+    f.write("work/main_go", "");
+    assert!(main_job.wait().unwrap().success());
+    assert!(fast_job.wait().unwrap().success());
+    assert!(f.path("work/fast_ran").exists());
+
+    // 3. [local] min_mem_gb waits and honors cancellation cleanly.
+    f.write("config", "[local]\nmin_mem_gb = 100000000\n");
+    f.chmod("config", 0o600);
+    let mut mem_job = f.cmd().args(["touch", "never_mem"]).spawn().unwrap();
+    until(|| f.status()["running"] == 1);
+    f.run(&["cancel", &mem_job.id().to_string()], 0);
+    assert_eq!(mem_job.wait().unwrap().code(), Some(143));
+    assert!(!f.path("work/never_mem").exists());
+
+    // 4. Per-job --exclusive CLI flag serializes without config.toml.
+    fs::remove_file(f.path("config")).unwrap();
+    let mut ex_job = f
+        .cmd()
+        .args([
+            "--exclusive",
+            "--",
+            "sh",
+            "-c",
+            "touch ex_ready; while ! test -e ex_go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ex_ready");
+    let mut fast2 = f
+        .cmd()
+        .args(["--fast", "--", "touch", "fast2_ran"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert!(!f.path("work/fast2_ran").exists());
+    f.write("work/ex_go", "");
+    assert!(ex_job.wait().unwrap().success());
+    assert!(fast2.wait().unwrap().success());
+    assert!(f.path("work/fast2_ran").exists());
+}
+
+#[test]
+fn submit_prechecks_disk_immediately_behind_busy_queue() {
+    let f = Fixture::new();
+    let mut head = f
+        .cmd()
+        .args([
+            "sh",
+            "-c",
+            "touch ready; while ! test -e go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/ready");
+
+    let start = Instant::now();
+    expect(
+        f.cmd()
+            .env("BUILDQ_MIN_FREE_GB", "1e12")
+            .args(["touch", "never_disk"]),
+        75,
+    );
+    assert!(start.elapsed().as_secs() < 2);
+    assert!(!f.path("work/never_disk").exists());
+    assert_eq!(
+        f.json(&["logs", "--last", "1", "--json"])[0]["outcome"],
+        "refused-disk"
+    );
+
+    f.write("work/go", "");
+    assert!(head.wait().unwrap().success());
+}
