@@ -5,9 +5,13 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 authors = ["Sarthak Shah <shahsarthakw@gmail.com>"]
+readme = "README.md"
 repository = "https://github.com/matchcase/buildq"
 homepage = "https://github.com/matchcase/buildq"
 description = "A foreground FIFO build queue for shared workstations"
+keywords = ["build", "queue", "cli", "agents", "fifo"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/", "stew.toml"]
 
 [dependencies]
 getrandom = "=0.4.4"
