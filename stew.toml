@@ -34,3 +34,11 @@ detail = "When many agents submit mixed-length jobs into a single lane, strict F
 priority = "normal"
 status = "open"
 added = "2026-12-26"
+
+[[wish]]
+id = 3
+title = "Limit how much CPU a job may use, per job and as a default for a lane"
+detail = "Even a single heavy job can saturate every core and overheat a thermal-constrained workstation. Suggested: buildq --cpu <percent> -- cmd and per-lane cpu_quota in [local], enforced via Linux cgroup cpu.max / user scope when available, with a clear message on macOS where unsupported."
+priority = "low"
+status = "open"
+added = "2026-12-26"

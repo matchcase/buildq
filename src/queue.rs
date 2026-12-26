@@ -122,7 +122,14 @@ struct Record {
     #[serde(default)]
     exclusive: bool,
     #[serde(default)]
+    no_pause: bool,
+    #[serde(default)]
     cancel_v1: bool,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct GateState {
+    reason: String,
+    since: f64,
 }
 struct Job {
     name: OsString,
@@ -130,6 +137,7 @@ struct Job {
     m: Metadata,
     r: Record,
     running: bool,
+    gate: Option<GateState>,
     error: Option<String>,
 }
 pub(crate) fn number(n: &OsStr) -> Option<u128> {
@@ -200,17 +208,42 @@ impl Job {
             .map(|n| n.to_string())
             .unwrap_or_else(|| self.name.to_string_lossy().trim_end_matches(".job").into())
     }
+    fn is_paused(&self) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|g| g.reason.starts_with("paused:"))
+    }
+    fn is_prestart_gated(&self) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|g| !g.reason.starts_with("paused:"))
+    }
     fn state(&self) -> &'static str {
-        if self.running { "running" } else { "waiting" }
+        if self.is_paused() {
+            "paused"
+        } else if self.is_prestart_gated() {
+            "gated"
+        } else if self.running {
+            "running"
+        } else {
+            "waiting"
+        }
     }
     fn view(&self, t: f64) -> Value {
         let started = self.r.started.or_else(|| {
-            self.running
+            (self.running && !self.is_prestart_gated())
                 .then(|| self.m.mtime() as f64 + self.m.mtime_nsec() as f64 * 1e-9)
         });
-        let since = if self.running { started } else { self.r.queued }
-            .unwrap_or(self.m.ctime() as f64 + self.m.ctime_nsec() as f64 * 1e-9);
-        let mut v = json!({"id":self.id,"pid":self.r.pid,"submitter_alive":self.r.pid.and_then(|p|alive(p,self.r.pid_start)),"command":null,"argv":null,"directory":null,"queued":self.r.queued,"started":started,"state":self.state(),"age_seconds":(t-since) as u64,"ordering_error":self.error});
+        let since = if let Some(g) = &self.gate {
+            g.since
+        } else if self.running {
+            started.unwrap_or(self.m.ctime() as f64 + self.m.ctime_nsec() as f64 * 1e-9)
+        } else {
+            self.r
+                .queued
+                .unwrap_or(self.m.ctime() as f64 + self.m.ctime_nsec() as f64 * 1e-9)
+        };
+        let mut v = json!({"id":self.id,"pid":self.r.pid,"submitter_alive":self.r.pid.and_then(|p|alive(p,self.r.pid_start)),"command":null,"argv":null,"directory":null,"queued":self.r.queued,"started":started,"state":self.state(),"age_seconds":(t-since).max(0.0) as u64,"ordering_error":self.error});
         logs::public(&mut v, "ticket", &self.name);
         if let Some(a) = &self.r.argv {
             logs::arguments(&mut v, "argv", a)
@@ -229,6 +262,13 @@ impl Job {
         }
         if self.r.exclusive {
             v["exclusive"] = json!(true)
+        }
+        if self.r.no_pause {
+            v["no_pause"] = json!(true)
+        }
+        if let Some(g) = &self.gate {
+            v["gate"] = json!(g.reason);
+            v["gated_since"] = json!(g.since);
         }
         v
     }
@@ -274,12 +314,21 @@ impl QueueGuard<'_> {
             if running && !jobs.is_empty() {
                 error = Some("running non-head ticket".into())
             }
+            let gate = if running {
+                name.to_str()
+                    .and_then(|s| s.strip_suffix(".job"))
+                    .and_then(|stem| d.read(format!("{stem}.gate")).ok())
+                    .and_then(|gf| serde_json::from_reader::<_, GateState>(gf).ok())
+            } else {
+                None
+            };
             jobs.push(Job {
                 name: name.clone(),
                 id,
                 m,
                 r,
                 running,
+                gate,
                 error,
             })
         }
@@ -296,6 +345,7 @@ impl QueueGuard<'_> {
                 if let Some(stem) = n
                     .strip_suffix(".owner")
                     .or_else(|| n.strip_suffix(".cancel"))
+                    .or_else(|| n.strip_suffix(".gate"))
                     && number(OsStr::new(&format!("{stem}.job"))).is_some()
                     && d.read(format!("{stem}.job"))
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -327,6 +377,7 @@ pub struct Ticket {
     pub label: Option<String>,
     pub max_seconds: Option<u64>,
     pub exclusive: bool,
+    pub no_pause: bool,
 }
 impl Ticket {
     pub fn recover(file: File, name: String, ahead: usize) -> Result<Self> {
@@ -351,6 +402,7 @@ impl Ticket {
             label: r.label,
             max_seconds: r.max_seconds,
             exclusive: r.exclusive,
+            no_pause: r.no_pause,
         })
     }
     pub fn stem(&self) -> &str {
@@ -401,13 +453,35 @@ impl Ticket {
         ev.check()?;
         self.file.write_all_at(b"running\n", m.len())?;
         self.file.flush()?;
-        self.started = Some(now());
         Ok(())
     }
-    pub fn finish(&self, q: &LanePaths, ev: &Events, code: u8, outcome: &str) {
-        self.finish_with(q, ev, code, outcome, 0)
+    pub fn mark_started(&mut self) {
+        self.started = Some(now());
+        let _ = self.file.set_modified(std::time::SystemTime::now());
     }
-    pub fn finish_with(&self, q: &LanePaths, ev: &Events, code: u8, outcome: &str, survivors: u32) {
+    pub fn set_gate(&self, q: &LanePaths, reason: &str, since: f64) {
+        let g = GateState {
+            reason: reason.into(),
+            since,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&g) {
+            let _ = q.dir.atomic(&format!("{}.gate", self.stem()), &bytes);
+        }
+    }
+    pub fn clear_gate(&self, q: &LanePaths) {
+        let _ = q.dir.remove(format!("{}.gate", self.stem()), false);
+    }
+    pub fn finish(&self, q: &LanePaths, ev: &Events, code: u8, outcome: &str) {
+        self.finish_with(q, ev, code, outcome, logs::RuntimeStats::default())
+    }
+    pub fn finish_with(
+        &self,
+        q: &LanePaths,
+        ev: &Events,
+        code: u8,
+        outcome: &str,
+        stats: logs::RuntimeStats,
+    ) {
         if let Err(e) = (logs::Completion {
             id: number(self.name.as_ref()).unwrap(),
             command: &self.argv,
@@ -417,7 +491,7 @@ impl Ticket {
             exit: code,
             outcome,
             name: self.label.as_deref(),
-            survivors,
+            stats,
             truncated: ev.truncated,
         })
         .write(&q.dir, self.stem())
@@ -486,6 +560,9 @@ pub fn enqueue(
     if opts.exclusive {
         extras.push_str(",\"exclusive\":true");
     }
+    if opts.no_pause {
+        extras.push_str(",\"no_pause\":true");
+    }
     writeln!(
         file,
         "{{\"command\":{},\"argv\":{},\"directory\":{},\"queued\":{queued},\"pid\":{pid},\"pid_start\":{},\"cancel_v1\":true{extras}}}",
@@ -506,6 +583,7 @@ pub fn enqueue(
         label: opts.name.clone(),
         max_seconds: opts.max_seconds,
         exclusive: opts.exclusive,
+        no_pause: opts.no_pause,
     };
     let bound = bind(&t.name);
     drop(guard);
@@ -581,10 +659,19 @@ pub fn snapshots(s: &Settings, lane: &str, all: bool, ev: &mut Events) -> Result
             }
             Ok(jobs) => {
                 let t = now();
-                let running = jobs.iter().filter(|j| j.running).count();
+                let gated = jobs.iter().filter(|j| j.is_prestart_gated()).count();
+                let paused = jobs.iter().filter(|j| j.is_paused()).count();
+                let running = jobs
+                    .iter()
+                    .filter(|j| j.running && j.gate.is_none())
+                    .count();
                 v["readable"] = json!(true);
                 v["running"] = json!(running);
-                v["waiting"] = json!(jobs.len() - running);
+                v["gated"] = json!(gated);
+                if paused > 0 {
+                    v["paused"] = json!(paused);
+                }
+                v["waiting"] = json!(jobs.len() - running - gated - paused);
                 if let Some(j) = jobs.iter().find(|j| j.error.is_some()) {
                     v["admission_error"] =
                         json!(format!("{:?}: {}", j.name, j.error.as_ref().unwrap()))

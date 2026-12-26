@@ -209,7 +209,15 @@ mod mach {
 }
 #[cfg(target_os = "macos")]
 use mach::available;
-pub fn memory_poll(floor: f64, poll_ms: u64, ev: &mut crate::supervise::Events) -> Result<()> {
+pub fn available_bytes() -> Option<u64> {
+    available()
+}
+pub fn memory_poll_hook(
+    floor: f64,
+    poll_ms: u64,
+    ev: &mut crate::supervise::Events,
+    mut on_wait: impl FnMut(),
+) -> Result<()> {
     let mut samples = 0u64;
     if floor <= 0. {
         return Ok(());
@@ -219,6 +227,9 @@ pub fn memory_poll(floor: f64, poll_ms: u64, ev: &mut crate::supervise::Events) 
         let bytes = available().ok_or_else(|| temp("available memory measurement failed"))?;
         if bytes as f64 >= floor * GB {
             break;
+        }
+        if samples == 0 {
+            on_wait();
         }
         if samples.is_multiple_of(warn_every) {
             warn(format!(
@@ -232,7 +243,7 @@ pub fn memory_poll(floor: f64, poll_ms: u64, ev: &mut crate::supervise::Events) 
     Ok(())
 }
 pub fn memory(floor: f64, ev: &mut crate::supervise::Events) -> Result<()> {
-    memory_poll(floor, 15_000, ev)
+    memory_poll_hook(floor, 15_000, ev, || {})
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -350,10 +361,23 @@ pub(crate) fn read_temp_from(
 }
 
 #[cfg(target_os = "linux")]
-pub fn temperature(
+pub fn current_temp(sensor: Option<&str>) -> Option<(f64, String)> {
+    read_temp_from(
+        Path::new("/sys/class/hwmon"),
+        Path::new("/sys/class/thermal"),
+        sensor,
+    )
+}
+#[cfg(not(target_os = "linux"))]
+pub fn current_temp(_sensor: Option<&str>) -> Option<(f64, String)> {
+    None
+}
+#[cfg(target_os = "linux")]
+pub fn temperature_hook(
     max_c: f64,
     sensor: Option<&str>,
     ev: &mut crate::supervise::Events,
+    mut on_wait: impl FnMut(),
 ) -> Result<()> {
     let mut samples = 0u64;
     let hwmon = Path::new("/sys/class/hwmon");
@@ -369,6 +393,9 @@ pub fn temperature(
         if temp_c <= max_c {
             break;
         }
+        if samples == 0 {
+            on_wait();
+        }
         if samples.is_multiple_of(15) {
             warn(format!(
                 "waiting to cool down: {temp_c:.1} C > {max_c} C ({name})"
@@ -381,10 +408,11 @@ pub fn temperature(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn temperature(
+pub fn temperature_hook(
     _max_c: f64,
     _sensor: Option<&str>,
     _ev: &mut crate::supervise::Events,
+    _on_wait: impl FnMut(),
 ) -> Result<()> {
     warn("max_temp_c is only supported on Linux; skipping temperature gate");
     Ok(())

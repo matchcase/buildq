@@ -195,7 +195,7 @@ use crate::{
     queue::{self, LanePaths, Ticket},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     env,
     ffi::{CString, OsStr, OsString},
     io::Read,
@@ -488,8 +488,8 @@ fn set_subreaper() {}
 
 #[cfg(target_os = "linux")]
 fn scan_tree(root: i32, leader: i32) -> (Vec<i32>, Vec<i32>) {
-    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    let mut state: HashMap<i32, char> = HashMap::new();
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    let mut state: std::collections::HashMap<i32, char> = std::collections::HashMap::new();
     let mut in_group = Vec::new();
     let mut direct_zombies = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
@@ -556,12 +556,59 @@ fn reap_non_leader(zombies: &[i32]) {
     }
 }
 #[cfg(target_os = "linux")]
+fn reap_reparented_zombies(leader: i32) {
+    // Reap orphaned grandchildren adopted via PR_SET_CHILD_SUBREAPER promptly
+    // without touching our direct child `leader` (which reap() owns).
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        let zpid = unsafe { info.si_pid() };
+        if zpid <= 0 || zpid == leader {
+            break;
+        }
+        let mut st = 0;
+        if unsafe { libc::waitpid(zpid, &mut st, libc::WNOHANG) } <= 0 {
+            break;
+        }
+    }
+}
+#[cfg(target_os = "linux")]
 fn reap_all_remaining() {
     let mut st = 0;
     while unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) } > 0 {}
 }
-#[cfg(not(target_os = "linux"))]
-fn group_alive(pgid: i32) -> bool {
+#[cfg(target_os = "macos")]
+fn group_has_others(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let mut buf = [0 as libc::pid_t; 64];
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            pgid,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if n < 0 {
+        return unsafe { libc::kill(-pgid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    let count = (n as usize) / size_of::<libc::pid_t>();
+    count >= buf.len() || buf[..count].iter().any(|&p| p != pgid)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn group_has_others(pgid: i32) -> bool {
     if pgid <= 1 {
         return false;
     }
@@ -600,6 +647,10 @@ pub fn monitor(
             }
         }
         let exited = done(pid)?;
+        #[cfg(target_os = "linux")]
+        if !exited {
+            reap_reparented_zombies(pid);
+        }
         ev.pump(0, &mut []);
         // A steady stream of notifications must neither starve the
         // transport nor defer escalation. Never reset this deadline.
@@ -627,59 +678,217 @@ pub fn monitor(
 }
 pub struct GroupOutcome {
     pub code: u8,
-    pub timed_out: bool,
+    pub outcome: &'static str,
     pub survivors: u32,
+    pub peak_temp_c: Option<f64>,
+    pub pause_count: u32,
+    pub paused_seconds: f64,
 }
-fn monitor_group(ev: &mut Events, pid: i32, max_runtime: Option<Duration>) -> Result<GroupOutcome> {
+struct RuntimeGuard<'a> {
+    cfg: &'a config::LocalConfig,
+    no_pause: bool,
+    ticket: &'a Ticket,
+    queue: &'a LanePaths,
+}
+fn signal_group_tree(me: i32, pid: i32, sig: i32, signaled: &mut HashSet<i32>) {
+    send(-pid, sig);
+    #[cfg(target_os = "linux")]
+    {
+        let (live, zombies) = scan_tree(me, pid);
+        reap_non_leader(&zombies);
+        for p in live {
+            send(p, sig);
+            signaled.insert(p);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (me, signaled);
+    }
+}
+fn monitor_group(
+    ev: &mut Events,
+    pid: i32,
+    max_runtime: Option<Duration>,
+    guard: Option<RuntimeGuard<'_>>,
+) -> Result<GroupOutcome> {
     let me = std::process::id() as i32;
-    let runtime_deadline = max_runtime.map(|d| Instant::now() + d);
+    let mut active_runtime = Duration::ZERO;
+    let mut last_tick = Instant::now();
+    let mut last_sample: Option<Instant> = None;
     let mut deadline: Option<Instant> = None;
     let mut timed_out = false;
+    let mut guard_stop: Option<&'static str> = None;
+    let mut paused_since: Option<Instant> = None;
+    let mut no_pause_until: Option<Instant> = None;
+    let mut pause_count: u32 = 0;
+    let mut paused_seconds: f64 = 0.0;
+    let mut peak_temp_c: Option<f64> = None;
     let mut signaled: HashSet<i32> = HashSet::new();
     let mut last_sig = SIGTERM;
+
+    let resume_if_paused = |paused: &mut Option<Instant>,
+                            paused_secs: &mut f64,
+                            signaled: &mut HashSet<i32>,
+                            guard: &Option<RuntimeGuard<'_>>|
+     -> Option<u64> {
+        let ps = paused.take()?;
+        let elapsed = ps.elapsed();
+        *paused_secs += elapsed.as_secs_f64();
+        if let Some(g) = guard {
+            g.ticket.clear_gate(g.queue);
+        }
+        signal_group_tree(me, pid, libc::SIGCONT, signaled);
+        Some(elapsed.as_secs())
+    };
+
     loop {
         ev.pump(0, &mut []);
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        if paused_since.is_none() {
+            active_runtime += dt;
+        }
         for (i, sig) in CANCEL.iter().enumerate() {
             if !std::mem::take(&mut ev.pending[i]) {
                 continue;
             }
+            resume_if_paused(
+                &mut paused_since,
+                &mut paused_seconds,
+                &mut signaled,
+                &guard,
+            );
             last_sig = *sig;
-            send(-pid, *sig);
-            #[cfg(target_os = "linux")]
-            {
-                let (live, zombies) = scan_tree(me, pid);
-                reap_non_leader(&zombies);
-                for p in live {
-                    send(p, *sig);
-                    signaled.insert(p);
-                }
-            }
+            signal_group_tree(me, pid, *sig, &mut signaled);
             deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
         }
-        let now = Instant::now();
-        if !timed_out && runtime_deadline.is_some_and(|rd| now >= rd) {
+        if !timed_out
+            && deadline.is_none()
+            && paused_since.is_none()
+            && max_runtime.is_some_and(|lim| active_runtime >= lim)
+        {
             timed_out = true;
             warn(format!(
                 "reached --max {}s limit; terminating job",
                 max_runtime.unwrap().as_secs()
             ));
             last_sig = SIGTERM;
-            send(-pid, SIGTERM);
-            #[cfg(target_os = "linux")]
-            {
-                let (live, zombies) = scan_tree(me, pid);
-                reap_non_leader(&zombies);
-                for p in live {
-                    send(p, SIGTERM);
-                    signaled.insert(p);
-                }
-            }
+            signal_group_tree(me, pid, SIGTERM, &mut signaled);
             deadline.get_or_insert_with(|| now + Duration::from_secs(5));
         }
+        if let Some(g) = &guard
+            && deadline.is_none()
+            && last_sample
+                .is_none_or(|ls| now.saturating_duration_since(ls) >= Duration::from_millis(250))
+        {
+            last_sample = Some(now);
+            let want_temp = g.cfg.pause_temp_c.is_some() || g.cfg.stop_temp_c.is_some();
+            let temp = if want_temp {
+                disk::current_temp(g.cfg.temp_sensor.as_deref())
+            } else {
+                None
+            };
+            if let Some((c, _)) = &temp {
+                peak_temp_c = Some(peak_temp_c.map_or(*c, |p| p.max(*c)));
+            }
+            let avail = if g.cfg.stop_mem_gb.is_some_and(|m| m > 0.0) {
+                disk::available_bytes()
+            } else {
+                None
+            };
+            let heat_stop_limit = if g.no_pause {
+                match (g.cfg.pause_temp_c, g.cfg.stop_temp_c) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                g.cfg.stop_temp_c
+            };
+            if let (Some((c, sensor_name)), Some(limit)) = (&temp, heat_stop_limit)
+                && *c >= limit
+            {
+                guard_stop = Some("stopped-heat");
+                warn(format!(
+                    "stopping job (heat: {c:.1} C >= {limit} C on {sensor_name})"
+                ));
+                resume_if_paused(
+                    &mut paused_since,
+                    &mut paused_seconds,
+                    &mut signaled,
+                    &guard,
+                );
+                last_sig = SIGTERM;
+                signal_group_tree(me, pid, SIGTERM, &mut signaled);
+                deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+            } else if let (Some(bytes), Some(floor)) = (avail, g.cfg.stop_mem_gb)
+                && floor > 0.0
+                && (bytes as f64) < floor * disk::GB
+            {
+                guard_stop = Some("stopped-memory");
+                warn(format!(
+                    "stopping job (memory: {:.2} GB < {floor} GB)",
+                    bytes as f64 / disk::GB
+                ));
+                resume_if_paused(
+                    &mut paused_since,
+                    &mut paused_seconds,
+                    &mut signaled,
+                    &guard,
+                );
+                last_sig = SIGTERM;
+                signal_group_tree(me, pid, SIGTERM, &mut signaled);
+                deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+            } else if !g.no_pause
+                && let (Some((c, sensor_name)), Some(pause_c)) = (&temp, g.cfg.pause_temp_c)
+            {
+                if paused_since.is_none()
+                    && *c >= pause_c
+                    && no_pause_until.is_none_or(|until| now >= until)
+                {
+                    signal_group_tree(me, pid, libc::SIGSTOP, &mut signaled);
+                    paused_since = Some(now);
+                    pause_count += 1;
+                    g.ticket.set_gate(g.queue, "paused:heat", logs::now());
+                    warn(format!(
+                        "pausing job (heat: {c:.1} C >= {pause_c} C on {sensor_name}; pause #{pause_count})"
+                    ));
+                } else if let Some(ps) = paused_since {
+                    let resume_c = g.cfg.effective_resume_temp().unwrap_or(pause_c - 10.0);
+                    let max_pause = g.cfg.effective_max_pause();
+                    if (*c <= resume_c || ps.elapsed() >= max_pause)
+                        && let Some(dur) = resume_if_paused(
+                            &mut paused_since,
+                            &mut paused_seconds,
+                            &mut signaled,
+                            &guard,
+                        )
+                    {
+                        let grace = (max_pause / 2)
+                            .clamp(Duration::from_millis(500), Duration::from_secs(5));
+                        no_pause_until = Some(now + grace);
+                        warn(format!(
+                            "resuming job ({c:.1} C on {sensor_name}, paused {dur}s)"
+                        ));
+                    }
+                }
+            }
+        }
         let exited = done(pid)?;
+        #[cfg(target_os = "linux")]
+        if !exited {
+            reap_reparented_zombies(pid);
+        }
         ev.pump(0, &mut []);
         let now = Instant::now();
         if deadline.is_some_and(|end| now >= end) {
+            resume_if_paused(
+                &mut paused_since,
+                &mut paused_seconds,
+                &mut signaled,
+                &guard,
+            );
             send(-pid, libc::SIGKILL);
             #[cfg(target_os = "linux")]
             {
@@ -720,7 +929,7 @@ fn monitor_group(ev: &mut Events, pid: i32, max_runtime: Option<Duration>) -> Re
                 }
             }
             #[cfg(not(target_os = "linux"))]
-            if !group_alive(pid) {
+            if !group_has_others(pid) {
                 break;
             }
         } else if deadline.is_some() {
@@ -735,19 +944,31 @@ fn monitor_group(ev: &mut Events, pid: i32, max_runtime: Option<Duration>) -> Re
                 }
             }
         }
-        let next_limit = match (deadline, (!timed_out).then_some(runtime_deadline).flatten()) {
+        let remaining_max = if !timed_out && paused_since.is_none() {
+            max_runtime.map(|lim| lim.saturating_sub(active_runtime))
+        } else {
+            None
+        };
+        let next_dur = match (
+            deadline.map(|end| end.saturating_duration_since(now)),
+            remaining_max,
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         let ms = if pending {
             0
         } else {
-            next_limit.map_or(250, |end| {
-                end.saturating_duration_since(now).as_millis().clamp(1, 250) as i32
-            })
+            next_dur.map_or(250, |d| d.as_millis().clamp(1, 250) as i32)
         };
         idle(ev, ms);
     }
+    resume_if_paused(
+        &mut paused_since,
+        &mut paused_seconds,
+        &mut signaled,
+        &guard,
+    );
     let status = reap(pid)?;
     #[cfg(target_os = "linux")]
     let survivors = if deadline.is_some() {
@@ -769,17 +990,31 @@ fn monitor_group(ev: &mut Events, pid: i32, max_runtime: Option<Duration>) -> Re
         let _ = (&me, &mut signaled, last_sig);
         0
     };
-    let code = if let Some(s) = ev.signal {
-        128 + s as u8
+    if pause_count > 0 {
+        let peak = peak_temp_c
+            .map(|c| format!("peak {c:.1} C, "))
+            .unwrap_or_default();
+        warn(format!(
+            "{peak}paused {pause_count} time(s) for {}",
+            logs::age(paused_seconds)
+        ));
+    }
+    let (code, outcome) = if let Some(s) = ev.signal {
+        (128 + s as u8, "finished")
+    } else if let Some(kind) = guard_stop {
+        (75, kind)
     } else if timed_out {
-        124
+        (124, "timed_out")
     } else {
-        status
+        (status, "finished")
     };
     Ok(GroupOutcome {
         code,
-        timed_out,
+        outcome,
         survivors,
+        peak_temp_c,
+        pause_count,
+        paused_seconds,
     })
 }
 pub fn idle(ev: &mut Events, ms: i32) {
@@ -805,6 +1040,7 @@ fn acquire_exec_lock(
     s: &Settings,
     exclusive: bool,
     ev: &mut Events,
+    mut on_wait: impl FnMut(),
 ) -> Result<Option<File>> {
     let base_name = s
         .base
@@ -839,6 +1075,7 @@ fn acquire_exec_lock(
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {
                 if !warned {
+                    on_wait();
                     warn(if exclusive {
                         "waiting for active jobs in other lanes (exclusive)"
                     } else {
@@ -1081,35 +1318,65 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
         ))
     }
     let mut outcome = "finished";
-    let mut survivors = 0;
+    let mut stats = logs::RuntimeStats::default();
+    let mut gated_start: Option<f64> = None;
+    let record_gate = |t: &Ticket, gs: &mut Option<f64>, reason: &str| {
+        let now_ts = logs::now();
+        gs.get_or_insert(now_ts);
+        t.set_gate(&q, reason, now_ts);
+    };
     let result = (|| {
         priority(10)?;
         let settings = Settings::new()?;
         let local_cfg = config::local(&settings)?;
         let exclusive = t.exclusive || local_cfg.is_exclusive(&q.lane);
-        let _exec_lock = acquire_exec_lock(&q, &settings, exclusive, ev)?;
+        let _exec_lock = acquire_exec_lock(&q, &settings, exclusive, ev, || {
+            record_gate(&t, &mut gated_start, "lane")
+        })?;
         if let Err(e) = Gate::new(&q.lane)?.check(&settings) {
             outcome = "refused-disk";
             return Err(e);
         }
         if let Some(mem) = local_cfg.min_mem_gb {
-            disk::memory_poll(mem, 2_000, ev)?;
+            disk::memory_poll_hook(mem, 2_000, ev, || {
+                record_gate(&t, &mut gated_start, "memory")
+            })?;
         }
         if let Some(max_c) = local_cfg.max_temp_c {
-            disk::temperature(max_c, local_cfg.temp_sensor.as_deref(), ev)?;
+            disk::temperature_hook(max_c, local_cfg.temp_sensor.as_deref(), ev, || {
+                record_gate(&t, &mut gated_start, "heat")
+            })?;
+        }
+        t.clear_gate(&q);
+        if let Some(gs) = gated_start {
+            stats.gated_seconds = (logs::now() - gs).max(0.0);
         }
         let mut env: Env = env::vars_os().collect();
         env.insert("BUILDQ_ACTIVE_JOB".into(), t.name.clone().into());
         let pid = spawn(ev, &t.argv, &env, [-1; 3], &[])?;
-        let res = monitor_group(ev, pid, t.max_seconds.map(Duration::from_secs))?;
-        survivors = res.survivors;
-        if res.timed_out && ev.signal.is_none() {
-            outcome = "timed_out";
-        }
+        t.mark_started();
+        let guard = local_cfg.has_runtime_guard().then_some(RuntimeGuard {
+            cfg: &local_cfg,
+            no_pause: t.no_pause,
+            ticket: &t,
+            queue: &q,
+        });
+        let res = monitor_group(ev, pid, t.max_seconds.map(Duration::from_secs), guard)?;
+        stats.survivors = res.survivors;
+        stats.peak_temp_c = res.peak_temp_c;
+        stats.pause_count = res.pause_count;
+        stats.paused_seconds = res.paused_seconds;
+        outcome = res.outcome;
         Ok(res.code)
     })();
+    t.clear_gate(&q);
+    if t.started.is_none()
+        && let Some(gs) = gated_start
+    {
+        stats.gated_seconds = (logs::now() - gs).max(0.0);
+    }
     let code = result.unwrap_or_else(Error::report);
-    t.finish_with(&q, ev, code, outcome, survivors);
+    t.finish_with(&q, ev, code, outcome, stats);
     Ok(code)
 }
 

@@ -34,10 +34,14 @@ fn run() -> Result<u8> {
     if let Action::Run(a, _, _) = &cli.action {
         cargo_guard::check(a)?
     }
-    if lane == "fast" {
-        warn("--fast lane (short checks run in parallel with the main queue)")
-    }
     let s = config::Settings::new()?;
+    if lane == "fast" {
+        if config::local(&s).is_ok_and(|c| c.is_exclusive("main")) {
+            warn("--fast lane (waits for a gap between exclusive main-lane jobs)")
+        } else {
+            warn("--fast lane (short checks run in parallel with the main queue)")
+        }
+    }
     let ev = &mut supervise::Events::new()?;
     match cli.action {
         Action::Print(_) => unreachable!(),

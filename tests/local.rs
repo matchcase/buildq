@@ -603,6 +603,9 @@ fn version_and_cli_validation_for_new_flags() {
         vec!["--exclusive", "--exclusive", "true"],
         vec!["--remote", "p", "--exclusive", "true"],
         vec!["--exclusive", "status"],
+        vec!["--no-pause", "--no-pause", "true"],
+        vec!["--remote", "p", "--no-pause", "true"],
+        vec!["--no-pause", "status"],
     ] {
         f.run(&bad, 2);
     }
@@ -756,26 +759,50 @@ fn exclusive_and_local_config_gates() {
         .spawn()
         .unwrap();
     f.wait("work/main_ready");
-    let mut fast_job = f
+    let fast_job = f
         .cmd()
         .args(["--fast", "--", "touch", "fast_ran"])
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    until(|| f.json(&["status", "--local", "--all", "--json"])["queues"][1]["gated"] == 1);
+    let fast_q = f.json(&["status", "--local", "--all", "--json"])["queues"][1].clone();
+    assert_eq!(fast_q["running"], 0);
+    assert_eq!(fast_q["jobs"][0]["state"], "gated");
+    assert_eq!(fast_q["jobs"][0]["gate"], "lane");
+    let status_text = String::from_utf8(f.run(&["status", "--local", "--all"], 0).stdout).unwrap();
+    assert!(status_text.contains("gated:lane"), "{status_text}");
+    std::thread::sleep(std::time::Duration::from_millis(80));
     assert!(!f.path("work/fast_ran").exists());
     f.write("work/main_go", "");
     assert!(main_job.wait().unwrap().success());
-    assert!(fast_job.wait().unwrap().success());
+    let fast_out = fast_job.wait_with_output().unwrap();
+    assert!(fast_out.status.success());
+    let fast_err = String::from_utf8_lossy(&fast_out.stderr);
+    assert!(
+        fast_err.contains("waits for a gap between exclusive main-lane jobs"),
+        "{fast_err}"
+    );
     assert!(f.path("work/fast_ran").exists());
+    let fast_logs = f.json(&["logs", "--lane", "fast", "--last", "1", "--json"]);
+    assert!(
+        fast_logs[0]["gated_seconds"].as_f64().unwrap_or(0.0) > 0.0,
+        "{fast_logs}"
+    );
 
-    // 3. [local] min_mem_gb waits and honors cancellation cleanly.
+    // 3. [local] min_mem_gb reports gated:memory, leaves started=null on cancel, and honors cancel.
     f.write("config", "[local]\nmin_mem_gb = 100000000\n");
     f.chmod("config", 0o600);
     let mut mem_job = f.cmd().args(["touch", "never_mem"]).spawn().unwrap();
-    until(|| f.status()["running"] == 1);
+    until(|| f.status()["gated"] == 1);
+    assert_eq!(f.status()["running"], 0);
+    assert_eq!(f.status()["jobs"][0]["state"], "gated");
+    assert_eq!(f.status()["jobs"][0]["gate"], "memory");
     f.run(&["cancel", &mem_job.id().to_string()], 0);
     assert_eq!(mem_job.wait().unwrap().code(), Some(143));
     assert!(!f.path("work/never_mem").exists());
+    let mem_log = f.json(&["logs", "--last", "1", "--json"]);
+    assert!(mem_log[0]["started"].is_null(), "{mem_log}");
 
     // 4. Per-job --exclusive CLI flag serializes without config.toml.
     fs::remove_file(f.path("config")).unwrap();
@@ -834,4 +861,101 @@ fn submit_prechecks_disk_immediately_behind_busy_queue() {
 
     f.write("work/go", "");
     assert!(head.wait().unwrap().success());
+}
+
+#[test]
+fn inflight_memory_and_thermal_guards() {
+    let f = Fixture::new();
+    // 1. Validate bad in-flight guard configs fail closed.
+    for bad in [
+        "[local]\npause_temp_c = 70\nresume_temp_c = 75\n",
+        "[local]\npause_temp_c = 80\nstop_temp_c = 75\n",
+        "[local]\nmax_pause_seconds = 0\n",
+        "[local]\nstop_mem_gb = -1\n",
+    ] {
+        f.write("config", bad);
+        f.chmod("config", 0o600);
+        f.run(&["true"], 2);
+    }
+
+    // 2. stop_mem_gb stops a running job with exit 75 and outcome "stopped-memory".
+    f.write("config", "[local]\nstop_mem_gb = 100000000\n");
+    f.chmod("config", 0o600);
+    let out = f.run(&["sleep", "30"], 75);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("stopping job (memory:"), "{err}");
+    let logs = f.json(&["logs", "--last", "1", "--json"]);
+    assert_eq!(logs[0]["outcome"], "stopped-memory");
+    assert_eq!(logs[0]["exit"], 75);
+
+    // 3. On Linux hosts with readable hwmon/thermal sensors, verify --no-pause stop and pause/resume.
+    #[cfg(target_os = "linux")]
+    {
+        let has_sensor = std::fs::read_dir("/sys/class/hwmon").is_ok_and(|mut rd| {
+            rd.any(|e| {
+                e.ok().is_some_and(|d| {
+                    std::fs::read_dir(d.path()).is_ok_and(|mut f| {
+                        f.any(|x| {
+                            x.ok().is_some_and(|p| {
+                                p.file_name()
+                                    .to_str()
+                                    .is_some_and(|n| n.starts_with("temp") && n.ends_with("_input"))
+                            })
+                        })
+                    })
+                })
+            })
+        });
+        if has_sensor {
+            // 3a. --no-pause stops immediately at pause_temp_c with stopped-heat + peak_temp_c.
+            f.write(
+                "config",
+                "[local]\npause_temp_c = 21\nresume_temp_c = 20\nstop_temp_c = 115\n",
+            );
+            f.chmod("config", 0o600);
+            let out = f.run(&["--no-pause", "--", "sleep", "30"], 75);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("stopping job (heat:"), "{err}");
+            let logs = f.json(&["logs", "--last", "1", "--json"]);
+            assert_eq!(logs[0]["outcome"], "stopped-heat");
+            assert_eq!(logs[0]["exit"], 75);
+            assert!(logs[0]["peak_temp_c"].as_f64().unwrap_or(0.0) >= 21.0);
+
+            // 3b. Pause on heat, show paused:heat in status, resume after max_pause_seconds=1, and finish.
+            f.write(
+                "config",
+                "[local]\npause_temp_c = 21\nresume_temp_c = 20\nmax_pause_seconds = 1\nstop_temp_c = 115\n",
+            );
+            f.chmod("config", 0o600);
+            let job = f
+                .cmd()
+                .args(["--max", "5", "--", "sh", "-c", "sleep 0.4; touch done_heat"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            until(|| {
+                f.status()["jobs"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .is_some_and(|j| j["state"] == "paused" && j["gate"] == "paused:heat")
+            });
+            let st = f.status();
+            assert_eq!(st["paused"], 1);
+            assert!(!st["jobs"][0]["started"].is_null(), "{st}");
+            let status_txt = String::from_utf8(f.run(&["status", "--local"], 0).stdout).unwrap();
+            assert!(status_txt.contains("paused:heat"), "{status_txt}");
+            assert!(status_txt.contains("1 paused"), "{status_txt}");
+            let out = job.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(f.path("work/done_heat").exists());
+            let logs = f.json(&["logs", "--last", "1", "--json"]);
+            assert_eq!(logs[0]["outcome"], "finished");
+            assert!(logs[0]["pause_count"].as_u64().unwrap_or(0) >= 1, "{logs}");
+            assert!(
+                logs[0]["paused_seconds"].as_f64().unwrap_or(0.0) >= 0.8,
+                "{logs}"
+            );
+            assert!(logs[0]["peak_temp_c"].as_f64().unwrap_or(0.0) >= 21.0);
+        }
+    }
 }

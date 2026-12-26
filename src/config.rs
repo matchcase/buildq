@@ -91,6 +91,11 @@ pub struct LocalConfig {
     pub max_temp_c: Option<f64>,
     pub temp_sensor: Option<String>,
     pub exclusive_lanes: Vec<String>,
+    pub pause_temp_c: Option<f64>,
+    pub resume_temp_c: Option<f64>,
+    pub max_pause_seconds: Option<u64>,
+    pub stop_temp_c: Option<f64>,
+    pub stop_mem_gb: Option<f64>,
 }
 impl LocalConfig {
     pub fn validate(&self) -> Result<()> {
@@ -104,6 +109,43 @@ impl LocalConfig {
         {
             return Err(usage("invalid [local] max_temp_c (expected 20..=120)"));
         }
+        if let Some(v) = self.pause_temp_c
+            && (!v.is_finite() || !(20.0..=120.0).contains(&v))
+        {
+            return Err(usage("invalid [local] pause_temp_c (expected 20..=120)"));
+        }
+        if let Some(v) = self.resume_temp_c {
+            if !v.is_finite() || !(20.0..=120.0).contains(&v) {
+                return Err(usage("invalid [local] resume_temp_c (expected 20..=120)"));
+            }
+            if let Some(p) = self.pause_temp_c
+                && v >= p
+            {
+                return Err(usage("[local] resume_temp_c must be below pause_temp_c"));
+            }
+        }
+        if let Some(n) = self.max_pause_seconds
+            && !(1..=3600).contains(&n)
+        {
+            return Err(usage(
+                "invalid [local] max_pause_seconds (expected 1..=3600)",
+            ));
+        }
+        if let Some(v) = self.stop_temp_c {
+            if !v.is_finite() || !(20.0..=120.0).contains(&v) {
+                return Err(usage("invalid [local] stop_temp_c (expected 20..=120)"));
+            }
+            if let Some(p) = self.pause_temp_c
+                && v < p
+            {
+                return Err(usage("[local] stop_temp_c must be >= pause_temp_c"));
+            }
+        }
+        if let Some(v) = self.stop_mem_gb
+            && (!v.is_finite() || v < 0.)
+        {
+            return Err(usage("invalid [local] stop_mem_gb"));
+        }
         if let Some(s) = &self.temp_sensor
             && (s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
         {
@@ -116,6 +158,18 @@ impl LocalConfig {
     }
     pub fn is_exclusive(&self, lane: &str) -> bool {
         self.exclusive_lanes.iter().any(|l| l == lane)
+    }
+    pub fn has_runtime_guard(&self) -> bool {
+        self.pause_temp_c.is_some()
+            || self.stop_temp_c.is_some()
+            || self.stop_mem_gb.is_some_and(|m| m > 0.0)
+    }
+    pub fn effective_resume_temp(&self) -> Option<f64> {
+        self.pause_temp_c
+            .map(|p| self.resume_temp_c.unwrap_or_else(|| (p - 10.0).max(20.0)))
+    }
+    pub fn effective_max_pause(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.max_pause_seconds.unwrap_or(60))
     }
 }
 #[derive(Deserialize, Debug, Default)]

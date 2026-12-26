@@ -97,6 +97,14 @@ pub fn arguments(row: &mut Value, k: &str, a: &[Word]) {
         row[format!("{k}_bytes")] = json!(a.iter().map(|x| x.0.as_bytes()).collect::<Vec<_>>())
     }
 }
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeStats {
+    pub survivors: u32,
+    pub gated_seconds: f64,
+    pub peak_temp_c: Option<f64>,
+    pub pause_count: u32,
+    pub paused_seconds: f64,
+}
 #[derive(Deserialize)]
 struct EndRecord {
     id: u128,
@@ -112,6 +120,14 @@ struct EndRecord {
     #[serde(default)]
     survivors: u32,
     #[serde(default)]
+    gated_seconds: f64,
+    #[serde(default)]
+    peak_temp_c: Option<f64>,
+    #[serde(default)]
+    pause_count: u32,
+    #[serde(default)]
+    paused_seconds: f64,
+    #[serde(default)]
     output_truncated: bool,
 }
 impl EndRecord {
@@ -124,6 +140,18 @@ impl EndRecord {
         }
         if self.survivors > 0 {
             v["survivors"] = json!(self.survivors)
+        }
+        if self.gated_seconds > 0.0 {
+            v["gated_seconds"] = json!((self.gated_seconds * 1000.0).round() / 1000.0)
+        }
+        if let Some(t) = self.peak_temp_c {
+            v["peak_temp_c"] = json!((t * 10.0).round() / 10.0)
+        }
+        if self.pause_count > 0 {
+            v["pause_count"] = json!(self.pause_count)
+        }
+        if self.paused_seconds > 0.0 {
+            v["paused_seconds"] = json!((self.paused_seconds * 100.0).round() / 100.0)
         }
         if self.output_truncated {
             v["output_truncated"] = json!(true)
@@ -140,7 +168,7 @@ pub struct Completion<'a> {
     pub exit: u8,
     pub outcome: &'a str,
     pub name: Option<&'a str>,
-    pub survivors: u32,
+    pub stats: RuntimeStats,
     pub truncated: bool,
 }
 impl Completion<'_> {
@@ -155,8 +183,20 @@ impl Completion<'_> {
         if let Some(n) = self.name {
             v["name"] = json!(n)
         }
-        if self.survivors > 0 {
-            v["survivors"] = json!(self.survivors)
+        if self.stats.survivors > 0 {
+            v["survivors"] = json!(self.stats.survivors)
+        }
+        if self.stats.gated_seconds > 0.0 {
+            v["gated_seconds"] = json!((self.stats.gated_seconds * 1000.0).round() / 1000.0)
+        }
+        if let Some(t) = self.stats.peak_temp_c {
+            v["peak_temp_c"] = json!((t * 10.0).round() / 10.0)
+        }
+        if self.stats.pause_count > 0 {
+            v["pause_count"] = json!(self.stats.pause_count)
+        }
+        if self.stats.paused_seconds > 0.0 {
+            v["paused_seconds"] = json!((self.stats.paused_seconds * 100.0).round() / 100.0)
         }
         if self.truncated {
             v["output_truncated"] = json!(true)
@@ -228,25 +268,39 @@ pub fn show(settings: &Settings, lane: &str, last: Option<usize>, json: bool) ->
         for Reverse(Item(r, _)) in items {
             let wait = r
                 .queued
-                .map(|q| age(r.started.unwrap_or(r.ended) - q))
+                .map(|q| age((r.started.unwrap_or(r.ended) - q - r.gated_seconds).max(0.0)))
                 .unwrap_or_else(|| "-".into());
+            let gated = if r.gated_seconds >= 0.5 {
+                format!(" gated {}", age(r.gated_seconds))
+            } else {
+                String::new()
+            };
             let run = r
                 .started
-                .map(|s| age(r.ended - s))
+                .map(|s| age((r.ended - s).max(0.0)))
                 .unwrap_or_else(|| "-".into());
             let label = r
                 .name
                 .as_deref()
                 .map(|s| format!("[{}] ", cli::safe(s)))
                 .unwrap_or_default();
-            let surv = if r.survivors > 0 {
-                format!("  survivors={}", r.survivors)
-            } else {
-                String::new()
-            };
+            let mut tail = String::new();
+            if let Some(t) = r.peak_temp_c {
+                tail.push_str(&format!("  peak={t:.1}C"));
+            }
+            if r.pause_count > 0 {
+                tail.push_str(&format!(
+                    "  paused={}x/{}",
+                    r.pause_count,
+                    age(r.paused_seconds)
+                ));
+            }
+            if r.survivors > 0 {
+                tail.push_str(&format!("  survivors={}", r.survivors));
+            }
             writeln!(
                 io::stdout(),
-                "#{} {} exit {}  wait {wait} run {run}  {label}{}  in {}{surv}",
+                "#{} {} exit {}  wait {wait}{gated} run {run}  {label}{}  in {}{tail}",
                 r.id,
                 cli::safe(&r.outcome),
                 r.exit,

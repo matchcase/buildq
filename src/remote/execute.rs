@@ -302,6 +302,7 @@ pub fn supervise_job(q: LanePaths, mut t: Ticket, ev: &mut Events, mut claim: Cl
         let result = (|| {
             let env = claim.prepare(&t, ev)?;
             ev.check()?;
+            t.mark_started();
             outcome = "finished";
             let out = Task::new(&t.argv, &env, Kind::Job)
                 .start(ev, Some((&mut claim.owner, &claim.gen_dir)))?;

@@ -2,7 +2,7 @@ use crate::error::*;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
-const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--name LABEL] [--max SECONDS] [--exclusive] [--] COMMAND [ARG ...]
+const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--name LABEL] [--max SECONDS] [--exclusive] [--no-pause] [--] COMMAND [ARG ...]
        buildq --remote PROFILE [--] COMMAND [ARG ...]
        buildq status [--local] [--all | --lane NAME] [--json]
        buildq wait [ID|PID|NAME|DIRECTORY] [--lane NAME]
@@ -12,7 +12,8 @@ const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--
 Run one foreground command per lane in FIFO order. Use -- before a
 reserved word or dash-prefixed program. The fast aliases share one lane.
 --name labels a job in status, logs, wait, and cancel. --max enforces a
-runtime limit in seconds (exit 124). --exclusive serializes across lanes.
+runtime limit in seconds (exit 124, excluding pauses). --exclusive
+serializes across lanes. --no-pause stops instead of pausing on heat.
 Wait observes the initial matches (default cwd). Cancel requests TERM.
 Status is read-only. Use --local to skip remote probes.
 Tickets and logs store arguments and paths verbatim. Keep secrets off
@@ -23,10 +24,11 @@ pub struct RunOpts {
     pub name: Option<String>,
     pub max_seconds: Option<u64>,
     pub exclusive: bool,
+    pub no_pause: bool,
 }
 impl RunOpts {
     pub fn has_local_only(&self) -> bool {
-        self.name.is_some() || self.max_seconds.is_some() || self.exclusive
+        self.name.is_some() || self.max_seconds.is_some() || self.exclusive || self.no_pause
     }
 }
 pub enum Action {
@@ -142,6 +144,11 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
             "--exclusive" if verb.is_empty() && remote.is_none() => {
                 if std::mem::replace(&mut opts.exclusive, true) {
                     return Err(usage("duplicate --exclusive"));
+                }
+            }
+            "--no-pause" if verb.is_empty() && remote.is_none() => {
+                if std::mem::replace(&mut opts.no_pause, true) {
+                    return Err(usage("duplicate --no-pause"));
                 }
             }
             "--all" if verb == "status" && lane.is_none() => all = true,
@@ -287,10 +294,15 @@ pub fn status(rows: Vec<serde_json::Value>, json: bool) -> Result<u8> {
                 .as_str()
                 .map(|s| format!("[{}] ", safe(s)))
                 .unwrap_or_default();
+            let state = match (j["state"].as_str(), j["gate"].as_str()) {
+                (Some("paused"), Some(g)) => g.to_owned(),
+                (Some("gated"), Some(g)) => format!("gated:{g}"),
+                _ => clean(&j["state"]),
+            };
             write!(
                 out,
-                "#{id:<4} {:7} {:>7}  {label}{cmd}  in {}",
-                clean(&j["state"]),
+                "#{id:<4} {:11} {:>7}  {label}{cmd}  in {}",
+                state,
                 crate::logs::age(j["age_seconds"].as_f64().unwrap_or(0.)),
                 clean(&j["directory"])
             )?;
@@ -302,7 +314,17 @@ pub fn status(rows: Vec<serde_json::Value>, json: bool) -> Result<u8> {
             }
             writeln!(out)?;
         }
-        writeln!(out, "{} running, {} waiting", q["running"], q["waiting"])?;
+        let gated = q["gated"].as_u64().unwrap_or(0);
+        let paused = q["paused"].as_u64().unwrap_or(0);
+        let mut parts = vec![format!("{} running", q["running"])];
+        if paused > 0 {
+            parts.push(format!("{paused} paused"));
+        }
+        if gated > 0 {
+            parts.push(format!("{gated} gated"));
+        }
+        parts.push(format!("{} waiting", q["waiting"]));
+        writeln!(out, "{}", parts.join(", "))?;
     }
     Ok(0)
 }
