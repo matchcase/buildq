@@ -16,7 +16,7 @@ agent = "antigravity"
 [commands]
 build = "cargo build --release --locked"
 test = "cargo test --locked --all-targets"
-install = "cargo install --path . --locked --force"
+install = 'RUSTFLAGS="--remap-path-prefix=$HOME=home --remap-path-prefix=$PWD=." cargo build --release --locked && mkdir -p "$HOME/.local/bin" && tmp="$HOME/.local/bin/.buildq.new.$$" && install -m 755 target/release/buildq "$tmp" && mv -f "$tmp" "$HOME/.local/bin/buildq"'
 update_deps = "cargo update"
 
 [maintain]
