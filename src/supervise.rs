@@ -604,8 +604,10 @@ fn group_has_others(pgid: i32) -> bool {
         return unsafe { libc::kill(-pgid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
     }
-    let count = (n as usize) / size_of::<libc::pid_t>();
-    count >= buf.len() || buf[..count].iter().any(|&p| p != pgid)
+    // Darwin's proc_listpgrppids divides proc_listpids' byte count by sizeof(int)
+    // and returns the number of PIDs directly.
+    let count = n as usize;
+    count >= buf.len() || buf[..count].iter().any(|&p| p > 0 && p != pgid)
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn group_has_others(pgid: i32) -> bool {
