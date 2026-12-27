@@ -96,6 +96,8 @@ pub struct LocalConfig {
     pub max_pause_seconds: Option<u64>,
     pub stop_temp_c: Option<f64>,
     pub stop_mem_gb: Option<f64>,
+    /// Yield a waiting main-lane job to a fast-lane job older than this many seconds (0 disables; default 60).
+    pub fast_promote_seconds: Option<u64>,
 }
 impl LocalConfig {
     pub fn validate(&self) -> Result<()> {
@@ -146,6 +148,13 @@ impl LocalConfig {
         {
             return Err(usage("invalid [local] stop_mem_gb"));
         }
+        if let Some(n) = self.fast_promote_seconds
+            && n > 86_400
+        {
+            return Err(usage(
+                "invalid [local] fast_promote_seconds (expected 0..=86400)",
+            ));
+        }
         if let Some(s) = &self.temp_sensor
             && (s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
         {
@@ -170,6 +179,13 @@ impl LocalConfig {
     }
     pub fn effective_max_pause(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.max_pause_seconds.unwrap_or(60))
+    }
+    pub fn effective_fast_promote(&self) -> Option<std::time::Duration> {
+        match self.fast_promote_seconds {
+            Some(0) => None,
+            Some(n) => Some(std::time::Duration::from_secs(n)),
+            None => Some(std::time::Duration::from_secs(60)),
+        }
     }
 }
 #[derive(Deserialize, Debug, Default)]

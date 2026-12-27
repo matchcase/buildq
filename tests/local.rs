@@ -663,6 +663,34 @@ fn named_jobs_wait_and_cancel() {
 }
 
 #[test]
+fn wait_finds_named_job_in_fast_lane() {
+    let f = Fixture::new();
+    let mut fast = f
+        .cmd()
+        .args([
+            "--fast",
+            "--name",
+            "fast-one",
+            "--",
+            "sh",
+            "-c",
+            "touch fast; while ! test -e go; do sleep .05; done",
+        ])
+        .spawn()
+        .unwrap();
+    f.wait("work/fast");
+    let mut wait = f.cmd().args(["wait", "fast-one"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(
+        wait.try_wait().unwrap().is_none(),
+        "wait returned before the fast-lane job finished"
+    );
+    f.write("work/go", "");
+    assert!(fast.wait().unwrap().success());
+    assert!(wait.wait().unwrap().success());
+}
+
+#[test]
 fn max_runtime_enforces_timeout() {
     let f = Fixture::new();
     let start = Instant::now();

@@ -845,8 +845,21 @@ fn monitor_group(
             } else if !g.no_pause
                 && let (Some((c, sensor_name)), Some(pause_c)) = (&temp, g.cfg.pause_temp_c)
             {
+                let base_resume = g.cfg.effective_resume_temp().unwrap_or(pause_c - 10.0);
+                // Thermal mass overshoots the hard stop after a few full-width resumes. Keep a
+                // little more headroom on each subsequent pause and cool further before resuming.
+                let resume_c = if pause_count > 1 {
+                    (base_resume - 2.0 * f64::from((pause_count - 1).min(3))).max(50.0)
+                } else {
+                    base_resume
+                };
+                let pause_at = if pause_count == 0 {
+                    pause_c
+                } else {
+                    (pause_c - 3.0 * f64::from(pause_count.min(4))).max(resume_c + 2.0)
+                };
                 if paused_since.is_none()
-                    && *c >= pause_c
+                    && *c >= pause_at
                     && no_pause_until.is_none_or(|until| now >= until)
                 {
                     signal_group_tree(me, pid, libc::SIGSTOP, &mut signaled);
@@ -854,10 +867,9 @@ fn monitor_group(
                     pause_count += 1;
                     g.ticket.set_gate(g.queue, "paused:heat", logs::now());
                     warn(format!(
-                        "pausing job (heat: {c:.1} C >= {pause_c} C on {sensor_name}; pause #{pause_count})"
+                        "pausing job (heat: {c:.1} C >= {pause_at:.1} C on {sensor_name}; pause #{pause_count})"
                     ));
                 } else if let Some(ps) = paused_since {
-                    let resume_c = g.cfg.effective_resume_temp().unwrap_or(pause_c - 10.0);
                     let max_pause = g.cfg.effective_max_pause();
                     if (*c <= resume_c || ps.elapsed() >= max_pause)
                         && let Some(dur) = resume_if_paused(
@@ -1041,6 +1053,7 @@ fn acquire_exec_lock(
     q: &LanePaths,
     s: &Settings,
     exclusive: bool,
+    fast_promote: Option<Duration>,
     ev: &mut Events,
     mut on_wait: impl FnMut(),
 ) -> Result<Option<File>> {
@@ -1066,8 +1079,27 @@ fn acquire_exec_lock(
     };
     let poll_ms = if q.lane == "fast" { 50 } else { 150 };
     let mut warned = false;
+    let mut yielding_fast: Option<Instant> = None;
+    let mut warned_fast = false;
     loop {
         ev.check()?;
+        // A steady main queue would otherwise grab the exclusive lock again before a waiting
+        // fast-lane supervisor wakes up. Give an aged fast-lane head a real gap first.
+        if exclusive
+            && q.lane != "fast"
+            && let Some(after) = fast_promote
+            && queue::fast_waiting_eligible(s, after, ev)?
+        {
+            let start = *yielding_fast.get_or_insert_with(Instant::now);
+            if start.elapsed() < Duration::from_secs(600) {
+                if !warned_fast {
+                    warn("yielding to an aged fast-lane job");
+                    warned_fast = true;
+                }
+                ev.sleep(100)?;
+                continue;
+            }
+        }
         let res = if exclusive {
             file.try_lock()
         } else {
@@ -1332,9 +1364,14 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
         let settings = Settings::new()?;
         let local_cfg = config::local(&settings)?;
         let exclusive = t.exclusive || local_cfg.is_exclusive(&q.lane);
-        let _exec_lock = acquire_exec_lock(&q, &settings, exclusive, ev, || {
-            record_gate(&t, &mut gated_start, "lane")
-        })?;
+        let _exec_lock = acquire_exec_lock(
+            &q,
+            &settings,
+            exclusive,
+            local_cfg.effective_fast_promote(),
+            ev,
+            || record_gate(&t, &mut gated_start, "lane"),
+        )?;
         if let Err(e) = Gate::new(&q.lane)?.check(&settings) {
             outcome = "refused-disk";
             return Err(e);

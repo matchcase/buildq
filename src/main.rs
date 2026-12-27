@@ -50,11 +50,9 @@ fn run() -> Result<u8> {
             remote::stream::enable_diagnostics();
             remote::submit(&s, &p, a, ev)
         }
-        Action::Wait(sel) => queue::wait(
-            &queue::LanePaths::writable(&s, lane)?,
-            ev,
-            sel.as_deref().unwrap_or(s.cwd.as_os_str()),
-        ),
+        Action::Wait(sel) => {
+            queue::wait_all(&s, lane, ev, sel.as_deref().unwrap_or(s.cwd.as_os_str()))
+        }
         Action::Cancel(sel) => queue::cancel(&queue::LanePaths::writable(&s, lane)?, ev, &sel),
         Action::Logs { last, json } => logs::show(&s, lane, last, json),
         Action::Status { local, all, json } => {

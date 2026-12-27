@@ -14,7 +14,7 @@ reserved word or dash-prefixed program. The fast aliases share one lane.
 --name labels a job in status, logs, wait, and cancel. --max enforces a
 runtime limit in seconds (exit 124, excluding pauses). --exclusive
 serializes across lanes. --no-pause stops instead of pausing on heat.
-Wait observes the initial matches (default cwd). Cancel requests TERM.
+Wait observes the initial matches (default cwd) across all local lanes. Cancel requests TERM.
 Status is read-only. Use --local to skip remote probes.
 Tickets and logs store arguments and paths verbatim. Keep secrets off
 the command line. Remote sync can include ignored files.

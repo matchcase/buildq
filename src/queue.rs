@@ -708,6 +708,129 @@ fn matches(j: &Job, selector: &OsStr) -> bool {
         .unwrap_or_else(|| path.to_owned());
     j.r.directory.as_ref().is_some_and(|v| v.0 == dir)
 }
+/// Is the fast lane's head waiting only on the cross-lane lock (not on heat/memory),
+/// and has it waited at least `promote_after`? Main-lane supervisors yield to such a job before
+/// taking the exclusive lock, so a steady main queue cannot starve short fast-lane checks.
+pub fn fast_waiting_eligible(
+    s: &Settings,
+    promote_after: std::time::Duration,
+    ev: &mut Events,
+) -> Result<bool> {
+    let Ok(q) = LanePaths::open(s.path("fast"), "fast", false, false) else {
+        return Ok(false);
+    };
+    let guard = q.guard(ev)?;
+    let jobs = guard.scan(false)?;
+    let Some(j) = jobs.first() else {
+        return Ok(false);
+    };
+    if j.running && j.gate.is_none() {
+        return Ok(false);
+    }
+    if let Some(g) = &j.gate
+        && (g.reason.starts_with("heat") || g.reason.starts_with("memory"))
+    {
+        return Ok(false);
+    }
+    let threshold = promote_after.as_secs_f64();
+    Ok(j.r.queued.is_some_and(|queued| now() - queued >= threshold))
+}
+
+/// Wait for matching jobs in the selected lane and every other local lane (main, fast, named).
+/// A named fast-lane job is found even when the caller did not pass --lane fast.
+pub fn wait_all(
+    s: &Settings,
+    selected_lane: &str,
+    ev: &mut Events,
+    selector: &OsStr,
+) -> Result<u8> {
+    let mut names = vec![selected_lane.to_owned()];
+    for fixed in ["main", "fast"] {
+        if !names.iter().any(|n| n == fixed) {
+            names.push(fixed.to_owned());
+        }
+    }
+    let mut prefix = s.base.file_name().unwrap().as_bytes().to_owned();
+    prefix.push(b'-');
+    if let Some(parent) = s.base.parent()
+        && let Ok(rd) = std::fs::read_dir(parent)
+    {
+        let mut more = vec![];
+        for e in rd.flatten() {
+            let n = e.file_name();
+            if let Some(l) = n
+                .as_bytes()
+                .strip_prefix(prefix.as_slice())
+                .and_then(|v| std::str::from_utf8(v).ok())
+                && cli::name(l)
+                && !matches!(l, "main" | "fast")
+                && e.path().join(LOCK).try_exists().is_ok_and(|ok| ok)
+            {
+                more.push(l.to_owned());
+            }
+        }
+        more.sort();
+        names.extend(more);
+    }
+    let mut lanes = vec![];
+    for l in &names {
+        let opened = if l == selected_lane {
+            // Preserve the old behavior: waiting in an empty selected lane creates its queue.
+            LanePaths::writable(s, l)
+        } else {
+            LanePaths::open(s.path(l), l, false, false).map_err(Error::from)
+        };
+        if let Ok(q) = opened {
+            lanes.push(q);
+        }
+    }
+    let mut last: HashMap<(String, String), bool> = HashMap::new();
+    let mut first = true;
+    loop {
+        let mut set: HashMap<(String, String), bool> = HashMap::new();
+        let mut shown = vec![];
+        for q in &lanes {
+            let jobs = match q.guard(ev).and_then(|g| g.scan(false)) {
+                Ok(j) => j,
+                Err(_) => continue,
+            };
+            for j in &jobs {
+                let key = (q.lane.clone(), j.name.to_string_lossy().into_owned());
+                if (first && matches(j, selector)) || last.contains_key(&key) {
+                    set.insert(key, j.running);
+                    let lane = if q.lane == "main" {
+                        String::new()
+                    } else {
+                        format!(" [{}]", q.lane)
+                    };
+                    shown.push(format!(
+                        "#{}{lane} {} {} in {}",
+                        j.id(),
+                        j.state(),
+                        j.cmd(),
+                        j.directory()
+                    ));
+                }
+            }
+        }
+        if set.is_empty() {
+            if first {
+                warn(format!("no matching jobs in lanes: {}", names.join(", ")))
+            }
+            return Ok(0);
+        }
+        if set != last {
+            for line in shown {
+                warn(line)
+            }
+        }
+        last = set;
+        first = false;
+        ev.sleep(250)?
+    }
+}
+
+#[allow(dead_code)]
 pub fn wait(q: &LanePaths, ev: &mut Events, selector: &OsStr) -> Result<u8> {
     let mut last = HashMap::new();
     let mut first = true;
