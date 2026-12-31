@@ -705,7 +705,7 @@ fn max_runtime_enforces_timeout() {
 #[test]
 fn cancel_kills_setsid_descendants() {
     let f = Fixture::new();
-    // Exact repro of papercut #145: a grandchild calls setsid() to leave the job's process group.
+    // Regression test: a grandchild calls setsid() to leave the job's process group.
     let mut job = f
         .cmd()
         .args([

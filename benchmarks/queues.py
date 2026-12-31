@@ -1,4 +1,8 @@
-"""Additional Linux observations on private fixtures. No system cache flush."""
+"""Additional Linux queue observations on private fixtures. No system cache flush.
+
+Pass an explicit reference executable to compare side by side, or pass
+--rust-only to measure the Rust release binary standalone.
+"""
 import fcntl
 import json
 import os
@@ -8,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from startup import BIN, describe, invoke
+from startup import binary_identity, describe, invoke, resolve_binaries
 
 
 def fixtures(root):
@@ -85,8 +89,12 @@ def observe(binary, root):
 
 
 if __name__ == "__main__":
-    results = {}
-    for name, binary in BIN.items():
+    binaries = resolve_binaries(description=__doc__)
+    output = {
+        "binaries": {name: binary_identity(name, path) for name, path in binaries.items()}
+    }
+    Path("target").mkdir(exist_ok=True)
+    for name, binary in binaries.items():
         with tempfile.TemporaryDirectory(dir="target") as d:
-            results[name] = observe(binary, Path(d).resolve())
-    print(json.dumps(results))
+            output[name] = observe(binary, Path(d).resolve())
+    print(json.dumps(output))

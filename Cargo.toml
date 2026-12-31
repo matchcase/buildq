@@ -11,7 +11,7 @@ homepage = "https://github.com/matchcase/buildq"
 description = "A foreground FIFO build queue for shared workstations"
 keywords = ["build", "queue", "cli", "agents", "fifo"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/", "stew.toml"]
+exclude = [".github/"]
 
 [dependencies]
 getrandom = "=0.4.4"

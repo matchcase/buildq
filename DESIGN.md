@@ -4,15 +4,22 @@ This independent project is available under [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at the user's choice. Both license files
 carry the copyright notice.
 
+This document specifies the v0.1.0 core queue protocol, supervision model, and
+remote offloading architecture. Subsequent additions (such as `[local]` thermal,
+memory, and Btrfs guards, Linux `PR_SET_CHILD_SUBREAPER` support, and opt-in
+`bubblewrap` sandboxing) are summarized in [README.md](README.md) and
+[CHANGELOG.md](CHANGELOG.md).
+
 One Rust executable runs on Linux and macOS. Each local submission waits in
 the foreground, runs in its original directory and streams the child's output.
 A short-lived supervisor holds the running ticket. The filesystem is the queue.
 There is no service to install, socket to discover or background scheduler to
 restart. After a reboot, pending commands are never replayed.
 
-Claude Code, Codex and Antigravity can share a single workstation by wrapping
-their existing commands. If two agents submit link-heavy builds, the second
-waits. A third agent can run a small check in parallel in the fast lane.
+Multiple terminals, repositories, or coding agents can share a single
+workstation by wrapping their existing build commands. If two callers submit
+link-heavy builds, the second waits. A third caller can run a small check in
+parallel in the fast lane (unless `exclusive_lanes` is configured).
 This works across shells and repositories that see the **same state directory,
 UID and local filesystem**. A private sandbox queue cannot coordinate with a
 different mount. Independent lanes and hosts can still compete for resources.
@@ -25,18 +32,19 @@ buildq wait .
 buildq --remote gpu-host -- cargo test --lib
 ```
 
-The compatibility reference is the 893-line Python CLI. Both versions can
-share canonical tickets. Use Rust for cancellation throughout the rollout.
-Named lanes, structured queries, log browsing and profile-driven offloading
-ship together in v0.1. All
-machine-specific remote policy moves into user configuration.
+The compatibility reference is an earlier 893-line Python CLI. Both versions
+share canonical tickets; Rust performs cancellation via verified process start
+times and refuses legacy Python tickets that lack `pid_start`.
+Named lanes, structured queries, log browsing, and profile-driven offloading
+ship together in v0.1, with machine-specific remote policy stored in user
+configuration.
 
-| Implementation question | Decision |
+| Design question | Reference |
 | --- | --- |
-| How does an agent join the queue? | [CLI, lanes and exits](#public-contract) and [migration differences](#migration-from-python) |
+| How does a caller join the queue? | [CLI, lanes and exits](#public-contract) and [migration differences](#migration-from-python) |
 | Which process owns a job? | [Queue protocol](#queue-protocol) and [supervision](#supervision-refusal-and-completion) |
 | How does a remote build keep its own inputs? | [Remote profiles](#remote-profiles) and [mirror isolation](#shipping-and-mirror-isolation) |
-| How do we verify compatibility and speed? | [Acceptance plan](#acceptance-plan) and [benchmark](#startup-benchmark) |
+| How is startup overhead measured? | [Startup benchmark](#startup-benchmark) and `tests/` |
 
 ## Why this interface
 
@@ -45,9 +53,10 @@ tables, JSON, log retrieval and wait/follow commands. Its [release history](http
 documents client failure exits. [Task Spooler](https://manpages.debian.org/unstable/task-spooler/tsp.1.en.html)
 uses a queue server, lists IDs and results, and usually spools output. Its
 `-f` operation waits and returns the command's status. That foreground behavior
-is the default here. A shell can use `buildq command && next` unchanged.
-Copy the useful ID, elapsed time and machine-readable views. Keep output on
-the caller's streams and store only completion metadata. Following the
+is the default here, so a shell can run `buildq command && next` unchanged.
+`buildq` adopts compact job IDs, elapsed times, and machine-readable views while
+keeping command output on the caller's streams and storing only completion
+metadata. Following the
 [CLI Guidelines](https://clig.dev/), diagnostics go to stderr and structured
 stdout contains exactly one JSON document plus a newline.
 
@@ -77,51 +86,18 @@ execution use this path. Only the remote path supplies a preparation step.
 Read-only handles expose no creation or cleanup methods. Keep unsafe code in
 small OS wrappers with documented descriptor, signal and buffer invariants.
 
-### Reproducible dependency set
+### Dependency boundary
 
-```toml
-[package]
-name = "buildq"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
-license = "MIT OR Apache-2.0"
-
-[dependencies]
-getrandom = "=0.4.4"
-libc = "=0.2.191"
-serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
-shlex = "=2.0.1"
-signal-hook = { version = "=0.3.18", default-features = false, features = ["iterator"] }
-toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
-```
-
-Use `std` for files, locks, time and Unix streams. Use
-`libc` for the remaining OS calls, `signal-hook` for pollable signal delivery
-and `getrandom::fill` for collision-resistant filenames. Serde provides typed
-records and profiles. JSON arbitrary precision preserves all 20-digit ticket
-sequences in status and history, including values above `u64::MAX`. TOML
-needs parsing only. Use `shlex` for shell-word
-inspection and POSIX remote shell quoting. Keep local argv opaque and
-encode rsync's transport argument with its own grammar.
-Use the standard test harness and subprocess fixtures, with no dev dependencies.
-
-On 2026-12-25 a disposable manifest with these pins resolved, passed
-`cargo check --offline --locked` and ran a dependency smoke test on Linux
-with rustc and Cargo **1.100.1**. The probe used a copy of the registry.
-All 30 registry archives in its lockfile matched checksums in
-`~/.cargo/registry/cache`. Linux x86-64 and macOS arm64 resolved the same
-23 active packages. macOS execution and the MSRV build remain release tests.
-Commit `Cargo.lock` with the first implementation and verify this resolution
-before accepting updates. Cargo omits build metadata in version requirements.
-
-| Group | Additional exact packages in the lock |
-| --- | --- |
-| Active | `cfg-if 1.0.5`, `errno 0.3.15`, `signal-hook-registry 1.4.9`, `itoa 1.0.19`, `memchr 2.8.4`, `zmij 1.0.23` |
-| Derive and Serde | `serde_core 1.0.230`, `serde_derive 1.0.230`, `proc-macro2 1.0.107`, `quote 1.0.47`, `syn 3.0.10`, `unicode-ident 1.0.27` |
-| TOML | `toml 1.2.3+spec-1.1.0` resolves the direct pin, with `serde_spanned 1.1.3`, `toml_datetime 1.1.3+spec-1.1.0`, `toml_parser 1.1.7+spec-1.1.0`, `winnow 1.0.5` |
-| Inactive on both targets | `equivalent 1.0.3`, `hashbrown 0.17.2`, `indexmap 2.14.2`, `toml_writer 1.2.0+spec-1.1.0`, `r-efi 7.2.0`, `windows-link 0.2.1`, `windows-sys 0.61.2` |
+Exact crate versions are pinned in [Cargo.toml](Cargo.toml) and
+[Cargo.lock](Cargo.lock). The crate uses `std` for files, locks, time, and Unix
+streams; `libc` for OS process/signal/filesystem calls; `signal-hook` for
+pollable signal delivery; `getrandom` for collision-resistant filenames;
+`serde` and `serde_json` (with arbitrary precision so 20-digit ticket sequences
+above `u64::MAX` round-trip intact) for structured records; `toml` (parse-only)
+for configuration; and `shlex` for shell-word inspection and POSIX remote shell
+quoting. Local argv remains opaque bytes, rsync transport arguments use rsync's
+own escaping grammar, and integration tests use the standard test harness with
+no dev dependencies.
 
 ## Public contract
 
@@ -1036,164 +1012,26 @@ probes. Distinguish unavailable, never installed, unreadable and timeout
 in text and JSON. Never substitute a local queue or let warnings corrupt
 JSON. Local `wait`, `cancel` and `logs` never probe hosts.
 
-## Acceptance plan
+## Startup benchmark
 
-Run Linux and macOS jobs at the MSRV and current stable with a committed
-lockfile. Run heavier stress suites separately. Invoke an installed queue
-wrapper outside the harness. Use absolute paths for the reference and
-candidate executables, a fresh private fixture directory per test and
-a synthetic PATH for helpers. Clear inherited `BUILDQ_ACTIVE_JOB`,
-`BUILDQ_REMOTE` and target overrides in fixture children. Make fallback
-roots private too. Never point tests at a live user queue. Compare the
-installed reference read-only, skip its external probes via `--local`
-and never invoke its host-specific mode.
+At `v0.1.0` (commit `f1209b9`, 2026-12-25), the Linux x86-64 test host produced
+the following warm wall times in milliseconds (median / nearest-rank p95). Each
+case pools 300 samples across three interleaved runs against the historical
+single-file Python reference implementation. See the
+[benchmark report](benchmarks/README.md) for methodology, standalone Rust
+reproduction instructions, and raw timings.
 
-```sh
-buildq --fast -- cargo check --locked --offline --all-targets
-buildq -- cargo test --locked --offline
-buildq -- cargo test --locked --offline --test stress -- --ignored --test-threads=1
-buildq -- cargo build --release --locked --offline
-```
-
-### Local differential and stress tests
-
-| Exercise | Required observation |
-| --- | --- |
-| Argument corpus | Both command forms, reserved words, nested separators, empty/quoted/non-UTF-8 values, multiline scripts, inherited cwd, environment and streams. Compare exact argv bytes and exits for success, 42, 255, 126, 127 and child signals. Normalize only dynamic fields in text comparisons. |
-| Guard | Test direct Cargo paths, toolchain overrides, every separate-value option, attached flags, aliases and filters on each side of `--`. Rejection returns 2 before state or transport access. |
-| Mixed queue | Run Python head with Rust waiter and reverse. Test older sparse tickets, mtime/ctime fallback, exact second line, age boundaries, one-line quoting, ID reset, PID/ID collisions and legacy logs. Verify both implementations see one running head. |
-| Admission invariants | Under real flocks inject `1-old.job`, a nonnumeric name, a 21-digit sequence, duplicate prefixes, a running non-head and two runners. Status must show all live entries and errors. Assert exit 1 and no new ticket, bypass or promotion. Repeat between head selection and supervisor recheck. Unlock the bad entry and verify recovery. |
-| PID reuse | Keep the ticket locked while replacing submitter and supervisor identities with mismatched start times. Assert zero signals to bystanders, ticket-scoped Rust cancellation and refusal of unprovable legacy targets. Exercise both sides of handoff. Never invoke Python cancel on a reused PID. |
-| Interruptibility | Stop a holder of `queue.lock` or remote `.lock`. Send INT and TERM separately during acquisition, including status and handoff. Require exit 130 or 143 within one second while the holder stays stopped. Inject mixed signal batches in every order and assert the same precedence and fixed deadline. |
-| Exec | Compare nested and supervised paths with a missing binary (127), no execute bit (126), executable shell text without shebang (1 and no side effect), empty PATH elements and a denied first candidate followed by a working one. |
-| Migration | Compare Python with Rust on a dash-prefixed fixture with and without `--`, `wait 1 2`, `cancel 1 2` in an empty lane and `wait --help`. Verify Rust errors 2 or help 0 without queue access. With a nonexistent relative target and an impossible floor require Python success and Rust 75, no child launch or directory creation in Rust. Repeat with an existing parent and sufficient space. |
-| FIFO | Hold a gated head. Release 64 simultaneous submitters, record actual sorted ticket order under the guard, then open the gate. Repeat 20 rounds. Assert identical start order, no overlapping in-lane intervals and no missing jobs. Demonstrate overlap across main, fast and a custom lane, and shared fast aliases. |
-| Crash reaping | Inject death before and after lock, partial write, enqueue and handoff. SIGKILL waiting submitters. Verify unlocked entries disappear on the next mutation and never in status. A live lock with dead, EPERM or recycled PID stays. A malformed live ticket must prevent a second runner. |
-| Supervision | Check SID, PGID, inherited nice 15 and floor 10. Trap each signal in a leader and worker. Let the leader exit early and a grandchild ignore TERM. Require forwarding, five-second escalation, no live group members and the original signal result. Flood signals during spawn, verify no unrelated target or zombie child. |
-| Submitter loss | Kill the submitter after handoff. A second submission must wait, then see one valid end record even with closed output. Cancel a detached worker via its ticket. Inspect inherited FDs and prove a surviving background process cannot block admission. |
-| Nested and observing | A same-lane wrapper execs once under the exact token. Stale tokens queue. Wait by ID, PID, relative directory, tilde and cwd. Add jobs during wait, reuse IDs, interrupt only the observer and check no-match exits. Cancel waiting and running jobs and inspect outcome, times and code. |
-| Disk and history | Inject statvfs values with reserved blocks, fractions, equality, disabled thresholds, inaccessible probes and a missing relative target. Verify refusal never runs the command. Exercise ENOSPC, log rename interruption, ordering ties, malformed history and `--last 0`. |
-| Read-only state | As an unprivileged user use read-only state, missing lock, unreadable lane, a stale file and unwritable temp roots. Compare directory entries, contents and mtimes before/after. Trace opens on Linux to exclude writes. Assert real path, reason, deterministic JSON and zero probes under `--local`. |
-| Fallback | Deny primary, then runtime, then every candidate. Check custom basenames, lane suffixes, warning text, explicit state and no fallback after admission. Accept a safe 0755 UID parent with 0700 lane. Reject writable-by-others parents, symlinks and wrong ownership. |
-
-Use pipes or marker barriers for ordering and a monotonic test watchdog for
-hangs. The watchdog must terminate fixture groups and collect ticket,
-process and log evidence. Repeat the handoff and exit race cases 1,000
-times with recorded random seeds. Measure timeouts separately from child
-failures.
-
-### Remote tests without a network
-
-- Load user, XDG, explicit and trusted repository fixtures. Verify field
-  precedence, array replacement, unknown keys, invalid values, denied
-  subcommands inside shell text, untrusted overrides and reserved paths.
-- Substitute recording executables for Git, SSH, rsync, Cargo, rustc and
-  disk probes. Have fake SSH launch the real internal entry locally with
-  a disposable remote home. Check arguments and byte-exact streams, no
-  unintended environment disclosure, quoting, pinned tools, auto/PATH
-  modes, missing tools (69), sync failure (75) and a child exit 255.
-- Integrate real local rsync against that transport. Compare dirty trees,
-  ignored assets, exclusions, sibling paths, cwd mode, deleted inputs and
-  same-basename repositories. Pause a job and prove a second transfer
-  cannot modify it. Stop a lock holder and interrupt clients during reserve,
-  receive and execution. Verify lock release and no replay.
-- Inject free space, total usage and memory just below, at and above limits.
-  Simulate malformed probes and advance a fake clock through 15 and 300 s.
-  Verify no build starts before admission. Test fetch warnings, missing
-  offline crates, disabled gates and preparation cancellation.
-- Close stdin during request, queue, mirror contention, memory wait, fetch
-  and execution. Simulate a broken output pipe, blocked consumer, stalled
-  SSH, oversized frames and loss after child exit. Assert bounded shutdown,
-  no replay, valid remote logs for admitted tickets and no leaked locks.
-  Prove status never installs or syncs and times out independently.
-
-#### Freshness and exclusion regressions
-
-**Compiled output.** With real rsync, Cargo and a dependency-free binary
-crate, upload generation A whose main prints
-`A`. Change that byte to `B`, restore the original mtime to nanosecond
-precision and verify identical length and timestamps before uploading B.
-Use a different worktree as a gated head. Submit **B then A**, release the
-head, build offline in each generation and execute each resulting binary.
-Require stdout `B` then `A`, distinct cwd, target and intermediate paths,
-and no prior fingerprints in either output tree. Repeat A then B and with
-a custom target and a shared build-directory setting in project config.
-Test that explicit attempts to override the output roots fail before
-launch. A successful compiler exit or file comparison alone cannot pass.
-
-**Exclusion invariant.** Populate every mandatory pattern, including nested
-matches, a sibling extra, a worktree `.git` file and directory variants,
-plus a user exclusion and allowed controls. For every permitted repository
-overlay the merged argv must retain the exact mandatory and user rule
-prefix. Its only possible additions are single negative filter arguments.
-Check this property on generated valid overlays, including empty lists,
-duplicates, globs, spaces and different orders. With real rsync inspect
-the received trees and assert that the transferred path set is always a
-subset of the baseline without the overlay. No protected file may arrive.
-Require allowed controls to arrive whenever no configured rule matches them.
-
-Test `!`, leading `+`, `-`, `H`, `S`, `P`, `R`, dot/colon merges,
-`merge`, `dir-merge`, LF, CR and NUL in both user and trusted repository
-inputs. Expect 2 and zero transport calls. An untrusted overlay, even one
-containing invalid TOML, must never be parsed or affect the plan. Reject
-extras resolving inside a protected ancestor.
-
-A Linux design probe used local rsync and fresh Cargo output roots to
-compile the equal-mtime pair in reverse order. The binaries printed B
-then A. Four filter combinations retained the mandatory exclusions, and
-a recording transport preserved spaces, both quotes and a backslash.
-These are component checks. The full CLI and generated overlay tests are
-release requirements.
-
-#### Transport and recovery regressions
-
-- Compare SSH argv across probe, reserve, receive, execution, cleanup and
-  status after normalizing only deadlines, destination suffix and operation.
-  Put a recording executable behind real rsync `-e` and round-trip spaces,
-  apostrophes, double quotes and backslashes exactly. Check that no implicit
-  config, host-key write, forwarding, proxy or local command can be enabled.
-- Refuse a projected disk or quota breach before the first payload byte.
-  Exercise two competing reservations, expiry, partial upload, lost receiver,
-  disconnect after publication and refusal after a capacity change. Sweep
-  with a fake clock. Verify reclamation of abandoned private generations,
-  retention of a queued generation past expiry and no deletion of live,
-  foreign or ambiguous entries. Race a claim against a sweep.
-- Replace each directory in the requested cwd in turn with a symlink,
-  including an intermediate component. Swap a directory after opening it.
-  Assert rejection or execution in the pinned original directory, never in
-  the replacement. No toolchain probe or command may enter an escaped path.
-- Have a leader exit while a descendant in a new session keeps both
-  output pipes open, first silent and then continuously writing. Verify
-  pipe closure at 500 ms with scheduling tolerance, truncation reporting,
-  one log, ticket release and acquisition of the mirror by the next job. Repeat with a blocked SSH sink and after TERM escalation. Clean up
-  the detached fixture explicitly.
-
-### Startup benchmark
-
-On 2026-12-25 the Linux x86-64 development host produced the following
-warm wall times in milliseconds (median / nearest-rank p95). Each case
-pools 300 samples across three interleaved runs. See the
-[benchmark report](benchmarks/README.md) for details and raw timings.
-
-| Invocation | Rust release | Python reference |
+| Invocation | Rust release (`v0.1.0`) | Historical Python reference |
 | --- | ---: | ---: |
 | `buildq --version` | 1.318 / 1.893 | unsupported |
 | `buildq --help` | 0.725 / 1.548 | 40.672 / 49.168 |
 | `buildq status --local` | 1.687 / 2.106 | 42.237 / 55.140 |
 | `buildq -- true` | 4.045 / 5.070 | 50.126 / 64.158 |
 
-Reproduce with a single harness under `buildq --fast --`, monotonic time
-around spawn through wait, null stdio, an isolated initialized empty queue
-on tmpfs, free-space checks disabled and an empty user config. Prime once
-with `true`, rotate case order, discard five warmups per case and collect
-100 successful samples each. Report median and nearest-rank p95. Verify
-106 successful end records including priming and warmups.
-
-For release, interleave Python and the Rust release executable, with
-identical isolated state per executable. Repeat three times and record OS,
-CPU, toolchain, filesystem, load and raw timings with the report. Target a
-Rust median at most half the Python median and a lower p95 on each warm
-case in the same run. Separately measure cold launch, durable logs on real storage,
-100-ticket status, idle CPU and queue handoff latency under contention.
-Track clean offline build time and release size. Treat semantic or locking
-regressions as release blockers regardless of speed.
+The harness (`benchmarks/startup.py` and `benchmarks/queues.py`) measures
+monotonic wall time from spawn through wait with null stdio, an isolated
+initialized queue on tmpfs, free-space checks disabled, and an empty user
+config, priming once with `true`, discarding five warmups per case, and
+verifying 106 completion records per run. Pass `--rust-only` to re-measure the
+Rust binary standalone, or pass an explicit path to a distinct reference binary
+to interleave a comparison.
