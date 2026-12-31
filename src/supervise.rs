@@ -193,6 +193,7 @@ use crate::{
     disk::{self, Gate},
     logs,
     queue::{self, LanePaths, Ticket},
+    sandbox,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -685,12 +686,15 @@ pub struct GroupOutcome {
     pub peak_temp_c: Option<f64>,
     pub pause_count: u32,
     pub paused_seconds: f64,
+    pub disk_delta_mb: Option<f64>,
 }
 struct RuntimeGuard<'a> {
     cfg: &'a config::LocalConfig,
     no_pause: bool,
     ticket: &'a Ticket,
     queue: &'a LanePaths,
+    disk_path: std::path::PathBuf,
+    start_disk_free: Option<u128>,
 }
 fn signal_group_tree(me: i32, pid: i32, sig: i32, signaled: &mut HashSet<i32>) {
     send(-pid, sig);
@@ -726,6 +730,9 @@ fn monitor_group(
     let mut pause_count: u32 = 0;
     let mut paused_seconds: f64 = 0.0;
     let mut peak_temp_c: Option<f64> = None;
+    let mut disk_samples: u64 = 0;
+    let mut peak_disk_free: Option<u128> = guard.as_ref().and_then(|g| g.start_disk_free);
+    let mut max_disk_drop: u128 = 0;
     let mut signaled: HashSet<i32> = HashSet::new();
     let mut last_sig = SIGTERM;
 
@@ -800,6 +807,25 @@ fn monitor_group(
             } else {
                 None
             };
+            let cur_disk_free = if g.cfg.has_disk_guard() {
+                disk::free(&g.disk_path).ok()
+            } else {
+                None
+            };
+            if let Some(cur) = cur_disk_free {
+                let peak = peak_disk_free.map_or(cur, |p| p.max(cur));
+                peak_disk_free = Some(peak);
+                max_disk_drop = max_disk_drop.max(peak.saturating_sub(cur));
+            }
+            let btrfs_err = if (g.cfg.min_btrfs_unallocated_gb.is_some_and(|v| v > 0.0)
+                || g.cfg.max_btrfs_meta_pct.is_some())
+                && disk_samples.is_multiple_of(4)
+            {
+                disk::btrfs_space(&g.disk_path).and_then(|info| disk::btrfs_violation(info, g.cfg))
+            } else {
+                None
+            };
+            disk_samples += 1;
             let heat_stop_limit = if g.no_pause {
                 match (g.cfg.pause_temp_c, g.cfg.stop_temp_c) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -833,6 +859,57 @@ fn monitor_group(
                     "stopping job (memory: {:.2} GB < {floor} GB)",
                     bytes as f64 / disk::GB
                 ));
+                resume_if_paused(
+                    &mut paused_since,
+                    &mut paused_seconds,
+                    &mut signaled,
+                    &guard,
+                );
+                last_sig = SIGTERM;
+                signal_group_tree(me, pid, SIGTERM, &mut signaled);
+                deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+            } else if let (Some(bytes), Some(floor)) = (cur_disk_free, g.cfg.stop_disk_gb)
+                && floor > 0.0
+                && (bytes as f64) < floor * disk::GB
+            {
+                guard_stop = Some("stopped-disk");
+                warn(format!(
+                    "stopping job (disk: {:.2} GB available < {floor} GB on {})",
+                    bytes as f64 / disk::GB,
+                    g.disk_path.display()
+                ));
+                resume_if_paused(
+                    &mut paused_since,
+                    &mut paused_seconds,
+                    &mut signaled,
+                    &guard,
+                );
+                last_sig = SIGTERM;
+                signal_group_tree(me, pid, SIGTERM, &mut signaled);
+                deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+            } else if let (Some(peak), Some(cur), Some(limit)) =
+                (peak_disk_free, cur_disk_free, g.cfg.max_disk_write_gb)
+                && limit > 0.0
+                && (peak.saturating_sub(cur) as f64) >= limit * disk::GB
+            {
+                guard_stop = Some("stopped-disk");
+                warn(format!(
+                    "stopping job (disk growth: {:.2} GB >= max_disk_write_gb={limit} GB on {})",
+                    peak.saturating_sub(cur) as f64 / disk::GB,
+                    g.disk_path.display()
+                ));
+                resume_if_paused(
+                    &mut paused_since,
+                    &mut paused_seconds,
+                    &mut signaled,
+                    &guard,
+                );
+                last_sig = SIGTERM;
+                signal_group_tree(me, pid, SIGTERM, &mut signaled);
+                deadline.get_or_insert_with(|| now + Duration::from_secs(5));
+            } else if let Some(msg) = btrfs_err {
+                guard_stop = Some("stopped-disk");
+                warn(format!("stopping job ({msg})"));
                 resume_if_paused(
                     &mut paused_since,
                     &mut paused_seconds,
@@ -984,6 +1061,12 @@ fn monitor_group(
         &guard,
     );
     let status = reap(pid)?;
+    if let Some(g) = &guard
+        && let (Some(peak), Ok(cur)) = (peak_disk_free, disk::free(&g.disk_path))
+    {
+        max_disk_drop = max_disk_drop.max(peak.saturating_sub(cur));
+    }
+    let disk_delta_mb = (max_disk_drop >= 1_000_000).then_some(max_disk_drop as f64 / 1_000_000.0);
     #[cfg(target_os = "linux")]
     let survivors = if deadline.is_some() {
         reap_all_remaining();
@@ -1029,6 +1112,7 @@ fn monitor_group(
         peak_temp_c,
         pause_count,
         paused_seconds,
+        disk_delta_mb,
     })
 }
 pub fn idle(ev: &mut Events, ms: i32) {
@@ -1132,10 +1216,22 @@ pub fn submit(
     ev: &mut Events,
 ) -> Result<u8> {
     let gate = Gate::new(lane)?;
-    let _ = config::local(s)?;
+    let local_cfg = config::local(s)?;
+    if let Some(policy) = sandbox::build_policy(
+        &s.cwd,
+        &local_cfg,
+        opts.sandbox,
+        opts.no_net,
+        &opts.sandbox_rw,
+    )? {
+        let _ = sandbox::wrap(&a, &policy)?;
+    }
     let q = LanePaths::writable(s, lane)?;
     let t = queue::enqueue(&q, ev, a, s.cwd.clone(), s.remote, &opts, |_| Ok(()))?;
-    if let Err(e) = gate.check(s) {
+    if let Err(e) = gate
+        .check(s)
+        .and_then(|()| disk::check_btrfs_limits(s, &local_cfg))
+    {
         t.finish(&q, ev, e.0, "refused-disk");
         let _ = q.dir.remove(&t.name, false);
         return Err(e);
@@ -1372,7 +1468,10 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
             ev,
             || record_gate(&t, &mut gated_start, "lane"),
         )?;
-        if let Err(e) = Gate::new(&q.lane)?.check(&settings) {
+        if let Err(e) = Gate::new(&q.lane)?
+            .check(&settings)
+            .and_then(|()| disk::check_btrfs_limits(&settings, &local_cfg))
+        {
             outcome = "refused-disk";
             return Err(e);
         }
@@ -1392,19 +1491,29 @@ pub fn supervisor(a: &[OsString]) -> Result<u8> {
         }
         let mut env: Env = env::vars_os().collect();
         env.insert("BUILDQ_ACTIVE_JOB".into(), t.name.clone().into());
-        let pid = spawn(ev, &t.argv, &env, [-1; 3], &[])?;
+        let exec_argv =
+            match sandbox::build_policy(&t.cwd, &local_cfg, t.sandbox, t.no_net, &t.sandbox_rw)? {
+                Some(policy) => sandbox::wrap(&t.argv, &policy)?,
+                None => t.argv.clone(),
+            };
+        let disk_path = disk::target_path(&settings);
+        let start_disk_free = disk::free(&disk_path).ok();
+        let pid = spawn(ev, &exec_argv, &env, [-1; 3], &[])?;
         t.mark_started();
         let guard = local_cfg.has_runtime_guard().then_some(RuntimeGuard {
             cfg: &local_cfg,
             no_pause: t.no_pause,
             ticket: &t,
             queue: &q,
+            disk_path,
+            start_disk_free,
         });
         let res = monitor_group(ev, pid, t.max_seconds.map(Duration::from_secs), guard)?;
         stats.survivors = res.survivors;
         stats.peak_temp_c = res.peak_temp_c;
         stats.pause_count = res.pause_count;
         stats.paused_seconds = res.paused_seconds;
+        stats.disk_delta_mb = res.disk_delta_mb;
         outcome = res.outcome;
         Ok(res.code)
     })();

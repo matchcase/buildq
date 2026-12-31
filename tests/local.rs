@@ -987,3 +987,148 @@ fn inflight_memory_and_thermal_guards() {
         }
     }
 }
+
+#[test]
+fn inflight_disk_and_btrfs_guards() {
+    let f = Fixture::new();
+
+    // 1. Invalid disk / btrfs / sandbox config keys fail closed with exit 2.
+    for bad in [
+        "[local]\nstop_disk_gb = -1\n",
+        "[local]\nmax_disk_write_gb = -0.5\n",
+        "[local]\nmin_btrfs_unallocated_gb = -2\n",
+        "[local]\nmax_btrfs_meta_pct = 40\n",
+        "[local]\nmax_btrfs_meta_pct = 100\n",
+        "[local]\nsandbox_tmp_mb = 0\n",
+    ] {
+        f.write("config", bad);
+        f.chmod("config", 0o600);
+        f.run(&["true"], 2);
+    }
+
+    // 2. stop_disk_gb stops a running job with exit 75 and outcome "stopped-disk".
+    f.write("config", "[local]\nstop_disk_gb = 100000000\n");
+    f.chmod("config", 0o600);
+    let out = f.run(&["sleep", "30"], 75);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("stopping job (disk:"), "{err}");
+    let logs = f.json(&["logs", "--last", "1", "--json"]);
+    assert_eq!(logs[0]["outcome"], "stopped-disk");
+    assert_eq!(logs[0]["exit"], 75);
+
+    // 3. max_disk_write_gb stops a runaway writer and records disk_delta_mb.
+    // Write 40 MiB across two ticks so even a concurrent 32 MiB test fixture cleanup in /tmp cannot mask the drop.
+    f.write("config", "[local]\nmax_disk_write_gb = 0.004\n");
+    f.chmod("config", 0o600);
+    let out = f.run(
+        &[
+            "sh",
+            "-c",
+            "sleep 0.3; dd if=/dev/zero of=bloat.bin bs=1M count=40 2>/dev/null; sleep 5",
+        ],
+        75,
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("disk growth:"), "{err}");
+    let logs = f.json(&["logs", "--last", "1", "--json"]);
+    assert_eq!(logs[0]["outcome"], "stopped-disk");
+    assert!(
+        logs[0]["disk_delta_mb"].as_f64().unwrap_or(0.0) >= 4.0,
+        "{logs}"
+    );
+    let _ = fs::remove_file(f.path("work/bloat.bin"));
+}
+
+#[test]
+fn sandbox_cli_validation_and_bwrap_isolation() {
+    let f = Fixture::new();
+
+    // 1. Conflicting or unsafe CLI flags fail closed with exit 2.
+    f.run(&["--sandbox", "--no-sandbox", "--", "true"], 2);
+    f.run(&["--no-sandbox", "--no-net", "--", "true"], 2);
+    f.run(&["--no-sandbox", "--sandbox-rw", "/tmp", "--", "true"], 2);
+    f.run(&["--sandbox", "--remote", "x", "--", "true"], 2);
+    f.run(&["--sandbox-rw", "/", "--", "true"], 2);
+    f.run(&["--sandbox-rw", "~/.ssh", "--", "true"], 2);
+
+    // 2. When bubblewrap is available on Linux, verify full filesystem, secret, tmpfs, and timeout isolation.
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap_ok = std::process::Command::new("bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "true",
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if bwrap_ok {
+            // 2a. Writes inside cwd succeed; writes to /tmp do not leak to host /tmp; host root is RO.
+            let marker = format!("buildq-sb-isolated-{}", std::process::id());
+            let host_tmp_leak = std::path::PathBuf::from("/tmp").join(&marker);
+            let _ = fs::remove_file(&host_tmp_leak);
+            let out = f.run(
+                &[
+                    "--sandbox",
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "echo ok > inside.txt && echo tmp > /tmp/{marker} && ! touch /etc/buildq_ro_probe 2>/dev/null"
+                    ),
+                ],
+                0,
+            );
+            assert!(out.status.success());
+            assert_eq!(
+                fs::read_to_string(f.path("work/inside.txt"))
+                    .unwrap()
+                    .trim(),
+                "ok"
+            );
+            assert!(!host_tmp_leak.exists(), "sandbox /tmp leaked to host /tmp!");
+
+            // 2b. --sandbox-rw permits writing to an explicit extra directory.
+            let extra = f.path("extra_rw");
+            fs::create_dir_all(&extra).unwrap();
+            f.run(
+                &[
+                    "--sandbox",
+                    "--sandbox-rw",
+                    extra.to_str().unwrap(),
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("echo rw_ok > {}/probe.txt", extra.display()),
+                ],
+                0,
+            );
+            assert_eq!(
+                fs::read_to_string(extra.join("probe.txt")).unwrap().trim(),
+                "rw_ok"
+            );
+
+            // 2c. --no-sandbox overrides [local] sandbox = true.
+            f.write("config", "[local]\nsandbox = true\nsandbox_tmp_mb = 32\n");
+            f.chmod("config", 0o600);
+            f.run(&["--no-sandbox", "--", "touch", "unsandboxed_ok"], 0);
+            assert!(f.path("work/unsandboxed_ok").exists());
+
+            // 2d. --max 1 cleanly kills a sandboxed sleeper with exit 124 and 0 survivors.
+            let out = f.run(
+                &["--sandbox", "--no-net", "--max", "1", "--", "sleep", "30"],
+                124,
+            );
+            assert_eq!(out.status.code(), Some(124));
+            let logs = f.json(&["logs", "--last", "1", "--json"]);
+            assert_eq!(logs[0]["outcome"], "timed_out");
+            assert!(logs[0]["survivors"].is_null(), "{logs}");
+        }
+    }
+}

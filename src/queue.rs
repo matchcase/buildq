@@ -124,6 +124,12 @@ struct Record {
     #[serde(default)]
     no_pause: bool,
     #[serde(default)]
+    sandbox: Option<bool>,
+    #[serde(default)]
+    no_net: bool,
+    #[serde(default)]
+    sandbox_rw: Vec<String>,
+    #[serde(default)]
     cancel_v1: bool,
 }
 #[derive(Serialize, Deserialize, Clone)]
@@ -266,6 +272,15 @@ impl Job {
         if self.r.no_pause {
             v["no_pause"] = json!(true)
         }
+        if let Some(sb) = self.r.sandbox {
+            v["sandbox"] = json!(sb)
+        }
+        if self.r.no_net {
+            v["no_net"] = json!(true)
+        }
+        if !self.r.sandbox_rw.is_empty() {
+            v["sandbox_rw"] = json!(&self.r.sandbox_rw)
+        }
         if let Some(g) = &self.gate {
             v["gate"] = json!(g.reason);
             v["gated_since"] = json!(g.since);
@@ -378,6 +393,9 @@ pub struct Ticket {
     pub max_seconds: Option<u64>,
     pub exclusive: bool,
     pub no_pause: bool,
+    pub sandbox: Option<bool>,
+    pub no_net: bool,
+    pub sandbox_rw: Vec<String>,
 }
 impl Ticket {
     pub fn recover(file: File, name: String, ahead: usize) -> Result<Self> {
@@ -403,6 +421,9 @@ impl Ticket {
             max_seconds: r.max_seconds,
             exclusive: r.exclusive,
             no_pause: r.no_pause,
+            sandbox: r.sandbox,
+            no_net: r.no_net,
+            sandbox_rw: r.sandbox_rw,
         })
     }
     pub fn stem(&self) -> &str {
@@ -563,6 +584,18 @@ pub fn enqueue(
     if opts.no_pause {
         extras.push_str(",\"no_pause\":true");
     }
+    if let Some(sb) = opts.sandbox {
+        extras.push_str(&format!(",\"sandbox\":{sb}"));
+    }
+    if opts.no_net {
+        extras.push_str(",\"no_net\":true");
+    }
+    if !opts.sandbox_rw.is_empty() {
+        extras.push_str(&format!(
+            ",\"sandbox_rw\":{}",
+            serde_json::to_string(&opts.sandbox_rw)?
+        ));
+    }
     writeln!(
         file,
         "{{\"command\":{},\"argv\":{},\"directory\":{},\"queued\":{queued},\"pid\":{pid},\"pid_start\":{},\"cancel_v1\":true{extras}}}",
@@ -584,6 +617,9 @@ pub fn enqueue(
         max_seconds: opts.max_seconds,
         exclusive: opts.exclusive,
         no_pause: opts.no_pause,
+        sandbox: opts.sandbox,
+        no_net: opts.no_net,
+        sandbox_rw: opts.sandbox_rw.clone(),
     };
     let bound = bind(&t.name);
     drop(guard);

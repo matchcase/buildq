@@ -713,7 +713,7 @@ fn receiver_args(a: &[&str]) -> bool {
     };
     opts.bytes().all(|b| b"logtprcR".contains(&b))
         && b"rcR".iter().all(|c| opts.as_bytes().contains(c))
-        && features.bytes().all(|b| b"iLsfxCIvu".contains(&b))
+        && features.bytes().all(|b| b"iLsfxCIvuTt".contains(&b))
         && options == ["--safe-links"]
 }
 pub fn receive(

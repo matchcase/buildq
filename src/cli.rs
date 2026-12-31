@@ -2,7 +2,7 @@ use crate::error::*;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
-const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--name LABEL] [--max SECONDS] [--exclusive] [--no-pause] [--] COMMAND [ARG ...]
+const HELP: &str = "Usage: buildq [--lane NAME | --fast | --check | --light] [--name LABEL] [--max SECONDS] [--exclusive] [--no-pause] [--sandbox | --no-sandbox] [--no-net] [--sandbox-rw PATH]... [--] COMMAND [ARG ...]
        buildq --remote PROFILE [--] COMMAND [ARG ...]
        buildq status [--local] [--all | --lane NAME] [--json]
        buildq wait [ID|PID|NAME|DIRECTORY] [--lane NAME]
@@ -14,6 +14,9 @@ reserved word or dash-prefixed program. The fast aliases share one lane.
 --name labels a job in status, logs, wait, and cancel. --max enforces a
 runtime limit in seconds (exit 124, excluding pauses). --exclusive
 serializes across lanes. --no-pause stops instead of pausing on heat.
+--sandbox isolates writes to cwd and a private /tmp via bubblewrap
+(Linux; --no-net disables network, --sandbox-rw PATH adds writable dirs,
+--no-sandbox opts out of [local].sandbox).
 Wait observes the initial matches (default cwd) across all local lanes. Cancel requests TERM.
 Status is read-only. Use --local to skip remote probes.
 Tickets and logs store arguments and paths verbatim. Keep secrets off
@@ -25,10 +28,19 @@ pub struct RunOpts {
     pub max_seconds: Option<u64>,
     pub exclusive: bool,
     pub no_pause: bool,
+    pub sandbox: Option<bool>,
+    pub no_net: bool,
+    pub sandbox_rw: Vec<String>,
 }
 impl RunOpts {
     pub fn has_local_only(&self) -> bool {
-        self.name.is_some() || self.max_seconds.is_some() || self.exclusive || self.no_pause
+        self.name.is_some()
+            || self.max_seconds.is_some()
+            || self.exclusive
+            || self.no_pause
+            || self.sandbox.is_some()
+            || self.no_net
+            || !self.sandbox_rw.is_empty()
     }
 }
 pub enum Action {
@@ -81,7 +93,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
     let action = loop {
         let Some(arg) = it.next() else {
             if opts.has_local_only() {
-                return Err(usage("--name, --max, and --exclusive apply only to runs"));
+                return Err(usage(
+                    "run options (--name, --max, --exclusive, --no-pause, --sandbox*) apply only to runs",
+                ));
             }
             break match verb {
                 "status" => Action::Status { local, all, json },
@@ -151,6 +165,34 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
                     return Err(usage("duplicate --no-pause"));
                 }
             }
+            "--sandbox" if verb.is_empty() && remote.is_none() => {
+                if opts.sandbox.replace(true).is_some() {
+                    return Err(usage("duplicate or conflicting --sandbox"));
+                }
+            }
+            "--no-sandbox" if verb.is_empty() && remote.is_none() => {
+                if opts.no_net
+                    || !opts.sandbox_rw.is_empty()
+                    || opts.sandbox.replace(false).is_some()
+                {
+                    return Err(usage("duplicate or conflicting --no-sandbox"));
+                }
+            }
+            "--no-net" if verb.is_empty() && remote.is_none() => {
+                if opts.sandbox == Some(false) || std::mem::replace(&mut opts.no_net, true) {
+                    return Err(usage("duplicate or conflicting --no-net"));
+                }
+            }
+            "--sandbox-rw" if verb.is_empty() && remote.is_none() => {
+                if opts.sandbox == Some(false) {
+                    return Err(usage("--sandbox-rw conflicts with --no-sandbox"));
+                }
+                let p = value()?;
+                if p.is_empty() || p.len() > 4096 || p.chars().any(char::is_control) {
+                    return Err(usage("invalid --sandbox-rw path"));
+                }
+                opts.sandbox_rw.push(p);
+            }
             "--all" if verb == "status" && lane.is_none() => all = true,
             "--local" if verb == "status" => local = true,
             "--json" if matches!(verb, "status" | "logs") => json = true,
@@ -190,7 +232,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli> {
                     return Err(usage("use --remote PROFILE -- COMMAND"));
                 }
                 if opts.has_local_only() {
-                    return Err(usage("--name, --max, and --exclusive apply only to runs"));
+                    return Err(usage(
+                        "run options (--name, --max, --exclusive, --no-pause, --sandbox*) apply only to runs",
+                    ));
                 }
             }
             _ if matches!(verb, "wait" | "cancel") && selector.is_none() => selector = Some(arg),

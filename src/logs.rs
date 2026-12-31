@@ -104,6 +104,7 @@ pub struct RuntimeStats {
     pub peak_temp_c: Option<f64>,
     pub pause_count: u32,
     pub paused_seconds: f64,
+    pub disk_delta_mb: Option<f64>,
 }
 #[derive(Deserialize)]
 struct EndRecord {
@@ -127,6 +128,8 @@ struct EndRecord {
     pause_count: u32,
     #[serde(default)]
     paused_seconds: f64,
+    #[serde(default)]
+    disk_delta_mb: Option<f64>,
     #[serde(default)]
     output_truncated: bool,
 }
@@ -152,6 +155,9 @@ impl EndRecord {
         }
         if self.paused_seconds > 0.0 {
             v["paused_seconds"] = json!((self.paused_seconds * 100.0).round() / 100.0)
+        }
+        if let Some(mb) = self.disk_delta_mb {
+            v["disk_delta_mb"] = json!((mb * 10.0).round() / 10.0)
         }
         if self.output_truncated {
             v["output_truncated"] = json!(true)
@@ -197,6 +203,9 @@ impl Completion<'_> {
         }
         if self.stats.paused_seconds > 0.0 {
             v["paused_seconds"] = json!((self.stats.paused_seconds * 100.0).round() / 100.0)
+        }
+        if let Some(mb) = self.stats.disk_delta_mb {
+            v["disk_delta_mb"] = json!((mb * 10.0).round() / 10.0)
         }
         if self.truncated {
             v["output_truncated"] = json!(true)

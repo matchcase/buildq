@@ -3,7 +3,10 @@ use crate::{
     error::*,
     fs,
 };
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 pub const GB: f64 = 1_000_000_000.;
 pub fn fs_info(p: &Path) -> io::Result<(u128, u128, bool)> {
     let c = fs::cstr(p.as_os_str())?;
@@ -33,6 +36,184 @@ pub fn number(s: &str) -> Result<f64> {
         .ok()
         .filter(|x| x.is_finite())
         .ok_or_else(|| usage(format!("invalid disk threshold {s:?}")))
+}
+pub fn target_path(s: &Settings) -> PathBuf {
+    let mut p = s.cwd.join(var("CARGO_TARGET_DIR").unwrap_or_default());
+    while matches!(p.try_exists(), Ok(false)) {
+        if !p.pop() {
+            return s.cwd.clone();
+        }
+    }
+    p
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BtrfsSpace {
+    pub unallocated_bytes: u128,
+    pub meta_total_bytes: u128,
+    pub meta_effective_used_bytes: u128,
+    pub meta_used_pct: f64,
+}
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 4])
+            && let Ok(val) = u8::from_str_radix(s, 8)
+        {
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_mountinfo_btrfs_dev(mountinfo: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut lcols = left.split(' ');
+        let Some(mp_raw) = lcols.nth(4) else {
+            continue;
+        };
+        let mut rcols = right.split(' ');
+        let Some(fstype) = rcols.next() else {
+            continue;
+        };
+        if fstype != "btrfs" {
+            continue;
+        }
+        let Some(source_raw) = rcols.next() else {
+            continue;
+        };
+        let mp_str = unescape_mount_path(mp_raw);
+        let mp = Path::new(&mp_str);
+        if path.starts_with(mp) {
+            let depth = mp.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+                best = Some((depth, unescape_mount_path(source_raw)));
+            }
+        }
+    }
+    best.map(|(_, src)| src)
+}
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_btrfs_from(
+    sysfs_root: &Path,
+    dev_name: Option<&str>,
+    device_total_bytes: u128,
+) -> Option<BtrfsSpace> {
+    let read_u128 = |p: PathBuf| -> Option<u128> {
+        std::fs::read_to_string(p).ok()?.trim().parse::<u128>().ok()
+    };
+    let mut candidates = Vec::new();
+    for e in std::fs::read_dir(sysfs_root).ok()?.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() || e.file_name() == "features" {
+            continue;
+        }
+        if !dir.join("allocation/metadata/total_bytes").is_file() {
+            continue;
+        }
+        if let Some(dev) = dev_name {
+            if dir.join("devices").join(dev).exists() {
+                candidates.clear();
+                candidates.push(dir);
+                break;
+            }
+        } else {
+            candidates.push(dir);
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    let root = &candidates[0];
+    let alloc = root.join("allocation");
+    let data_disk = read_u128(alloc.join("data/disk_total"))?;
+    let meta_disk = read_u128(alloc.join("metadata/disk_total"))?;
+    let sys_disk = read_u128(alloc.join("system/disk_total")).unwrap_or(0);
+    let meta_total = read_u128(alloc.join("metadata/total_bytes"))?;
+    let meta_used = read_u128(alloc.join("metadata/bytes_used"))?;
+    let global_rsv = read_u128(alloc.join("global_rsv_size")).unwrap_or(0);
+    if meta_total == 0 {
+        return None;
+    }
+    let allocated = data_disk.saturating_add(meta_disk).saturating_add(sys_disk);
+    let unallocated_bytes = device_total_bytes.saturating_sub(allocated);
+    let meta_effective_used_bytes = meta_used.saturating_add(global_rsv);
+    let meta_used_pct = (meta_effective_used_bytes as f64 / meta_total as f64) * 100.0;
+    Some(BtrfsSpace {
+        unallocated_bytes,
+        meta_total_bytes: meta_total,
+        meta_effective_used_bytes,
+        meta_used_pct,
+    })
+}
+#[cfg(target_os = "linux")]
+pub fn btrfs_space(p: &Path) -> Option<BtrfsSpace> {
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    let c = fs::cstr(p.as_os_str()).ok()?;
+    let is_btrfs = unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        libc::statfs(c.as_ptr(), &mut s) == 0 && (s.f_type as u64) == BTRFS_SUPER_MAGIC
+    };
+    if !is_btrfs {
+        return None;
+    }
+    let (_, total_bytes, _) = fs_info(p).ok()?;
+    let canon = std::fs::canonicalize(p).ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let src = parse_mountinfo_btrfs_dev(&mountinfo, &canon)?;
+    let dev_path = std::fs::canonicalize(&src).unwrap_or_else(|_| PathBuf::from(&src));
+    let dev_name = dev_path.file_name()?.to_str()?;
+    read_btrfs_from(Path::new("/sys/fs/btrfs"), Some(dev_name), total_bytes)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn btrfs_space(_p: &Path) -> Option<BtrfsSpace> {
+    None
+}
+pub fn btrfs_violation(info: BtrfsSpace, cfg: &crate::config::LocalConfig) -> Option<String> {
+    if let Some(floor) = cfg.min_btrfs_unallocated_gb
+        && floor > 0.0
+        && (info.unallocated_bytes as f64) < floor * GB
+    {
+        return Some(format!(
+            "btrfs unallocated {:.2} GB < {floor:.1} GB (metadata {:.1}% used; run btrfs balance or remove snapshots)",
+            info.unallocated_bytes as f64 / GB,
+            info.meta_used_pct
+        ));
+    }
+    if let Some(max_pct) = cfg.max_btrfs_meta_pct
+        && info.meta_used_pct >= max_pct
+    {
+        return Some(format!(
+            "btrfs metadata {:.1}% >= {max_pct:.1}% (unallocated {:.2} GB; free small files/snapshots or run btrfs balance)",
+            info.meta_used_pct,
+            info.unallocated_bytes as f64 / GB
+        ));
+    }
+    None
+}
+pub fn check_btrfs_limits(s: &Settings, cfg: &crate::config::LocalConfig) -> Result<()> {
+    if cfg.min_btrfs_unallocated_gb.is_none_or(|v| v <= 0.0) && cfg.max_btrfs_meta_pct.is_none() {
+        return Ok(());
+    }
+    let p = target_path(s);
+    if let Some(info) = btrfs_space(&p)
+        && let Some(msg) = btrfs_violation(info, cfg)
+    {
+        return Err(temp(format!("{}: {msg}", p.display())));
+    }
+    Ok(())
 }
 pub struct Gate {
     floor: f64,
@@ -69,12 +250,7 @@ impl Gate {
         if self.floor <= 0. {
             return Ok(());
         }
-        let mut p = s.cwd.join(var("CARGO_TARGET_DIR").unwrap_or_default());
-        while matches!(p.try_exists(), Ok(false)) {
-            if !p.pop() {
-                return Ok(());
-            }
-        }
+        let p = target_path(s);
         let Ok((bytes, total, is_tmpfs)) = fs_info(&p) else {
             return Ok(());
         };
@@ -462,6 +638,91 @@ mod tests {
         let (c, label) = read_temp_from(&hw, &tz, Some("acpitz")).unwrap();
         assert!((c - 53.0).abs() < 1e-6 && label == "acpitz");
         assert!(read_temp_from(&hw, &tz, Some("nonexistent")).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn btrfs_mountinfo_and_sysfs_parsing() {
+        let mi = "35 2 0:32 / / rw,relatime shared:1 - btrfs /dev/mapper/root rw,ssd\n\
+                  47 35 0:32 /gnu/store /gnu/store ro,relatime - btrfs /dev/mapper/root ro\n\
+                  55 35 0:40 / /mnt/my\\040drive rw - btrfs /dev/nvme1n1p1 rw\n\
+                  60 35 8:1 / /boot rw - ext4 /dev/nvme0n1p1 rw\n";
+        assert_eq!(
+            parse_mountinfo_btrfs_dev(mi, Path::new("/home/user/proj")),
+            Some("/dev/mapper/root".into())
+        );
+        assert_eq!(
+            parse_mountinfo_btrfs_dev(mi, Path::new("/mnt/my drive/work")),
+            Some("/dev/nvme1n1p1".into())
+        );
+        assert_eq!(
+            parse_mountinfo_btrfs_dev(mi, Path::new("/boot/efi")),
+            Some("/dev/mapper/root".into())
+        );
+
+        let root = std::env::temp_dir().join(format!("buildq-btrfs-{}", fs::random().unwrap()));
+        let uuid = root.join("278c6013-8155-4d67-acc6-57ed43a5fd70");
+        std::fs::create_dir_all(uuid.join("devices")).unwrap();
+        std::fs::create_dir_all(uuid.join("allocation/data")).unwrap();
+        std::fs::create_dir_all(uuid.join("allocation/metadata")).unwrap();
+        std::fs::create_dir_all(uuid.join("allocation/system")).unwrap();
+        std::fs::write(uuid.join("devices/dm-0"), "").unwrap();
+        // Simulate 794 GiB device with 774 GiB data + 15 GiB metadata (DUP) = 5 GiB unallocated
+        let gib = 1024u128 * 1024 * 1024;
+        std::fs::write(
+            uuid.join("allocation/data/disk_total"),
+            format!("{}\n", 774 * gib),
+        )
+        .unwrap();
+        std::fs::write(
+            uuid.join("allocation/metadata/disk_total"),
+            format!("{}\n", 15 * gib),
+        )
+        .unwrap();
+        std::fs::write(
+            uuid.join("allocation/system/disk_total"),
+            format!("{}\n", 16 * 1024 * 1024u128),
+        )
+        .unwrap();
+        std::fs::write(
+            uuid.join("allocation/metadata/total_bytes"),
+            format!("{}\n", 8 * gib),
+        )
+        .unwrap();
+        std::fs::write(
+            uuid.join("allocation/metadata/bytes_used"),
+            format!("{}\n", 7 * gib),
+        )
+        .unwrap();
+        std::fs::write(
+            uuid.join("allocation/global_rsv_size"),
+            format!("{}\n", 512 * 1024 * 1024u128),
+        )
+        .unwrap();
+
+        let info = read_btrfs_from(&root, Some("dm-0"), 794 * gib).unwrap();
+        assert!(info.unallocated_bytes < 6 * gib && info.unallocated_bytes > 4 * gib);
+        assert!((info.meta_used_pct - 93.75).abs() < 0.01);
+        assert!(read_btrfs_from(&root, Some("sda1"), 794 * gib).is_none());
+
+        let mut cfg = crate::config::LocalConfig {
+            min_btrfs_unallocated_gb: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            btrfs_violation(info, &cfg)
+                .unwrap()
+                .contains("btrfs unallocated")
+        );
+        cfg.min_btrfs_unallocated_gb = Some(1.0);
+        cfg.max_btrfs_meta_pct = Some(90.0);
+        assert!(
+            btrfs_violation(info, &cfg)
+                .unwrap()
+                .contains("btrfs metadata")
+        );
+        cfg.max_btrfs_meta_pct = Some(98.0);
+        assert!(btrfs_violation(info, &cfg).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

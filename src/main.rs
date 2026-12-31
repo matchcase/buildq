@@ -7,6 +7,7 @@ mod fs;
 mod logs;
 mod queue;
 mod remote;
+mod sandbox;
 mod supervise;
 use cli::Action;
 use error::*;

@@ -96,8 +96,24 @@ pub struct LocalConfig {
     pub max_pause_seconds: Option<u64>,
     pub stop_temp_c: Option<f64>,
     pub stop_mem_gb: Option<f64>,
+    /// Hard stop running job if target filesystem free space drops below this many GB.
+    pub stop_disk_gb: Option<f64>,
+    /// Hard stop running job if target filesystem free space drops by more than this many GB during the job.
+    pub max_disk_write_gb: Option<f64>,
+    /// Pre-flight and in-flight floor on Btrfs unallocated device space in GB (Linux Btrfs only).
+    pub min_btrfs_unallocated_gb: Option<f64>,
+    /// Pre-flight and in-flight ceiling on Btrfs metadata utilization percentage (50..=99.9, Linux Btrfs only).
+    pub max_btrfs_meta_pct: Option<f64>,
     /// Yield a waiting main-lane job to a fast-lane job older than this many seconds (0 disables; default 60).
     pub fast_promote_seconds: Option<u64>,
+    /// Run local jobs inside a bubblewrap sandbox by default (Linux only; opt out with --no-sandbox).
+    pub sandbox: bool,
+    /// Allow network access inside sandboxed jobs (default true; override with --no-net).
+    pub sandbox_net: Option<bool>,
+    /// Extra writable host directories inside sandboxed jobs (supports ~/ expansion).
+    pub sandbox_rw: Vec<String>,
+    /// Size cap in MiB for the sandbox's isolated /tmp tmpfs (optional).
+    pub sandbox_tmp_mb: Option<u64>,
 }
 impl LocalConfig {
     pub fn validate(&self) -> Result<()> {
@@ -148,6 +164,35 @@ impl LocalConfig {
         {
             return Err(usage("invalid [local] stop_mem_gb"));
         }
+        if let Some(v) = self.stop_disk_gb
+            && (!v.is_finite() || v < 0.)
+        {
+            return Err(usage("invalid [local] stop_disk_gb"));
+        }
+        if let Some(v) = self.max_disk_write_gb
+            && (!v.is_finite() || v < 0.)
+        {
+            return Err(usage("invalid [local] max_disk_write_gb"));
+        }
+        if let Some(v) = self.min_btrfs_unallocated_gb
+            && (!v.is_finite() || v < 0.)
+        {
+            return Err(usage("invalid [local] min_btrfs_unallocated_gb"));
+        }
+        if let Some(v) = self.max_btrfs_meta_pct
+            && (!v.is_finite() || !(50.0..=99.9).contains(&v))
+        {
+            return Err(usage(
+                "invalid [local] max_btrfs_meta_pct (expected 50..=99.9)",
+            ));
+        }
+        if let Some(mb) = self.sandbox_tmp_mb
+            && !(1..=1_048_576).contains(&mb)
+        {
+            return Err(usage(
+                "invalid [local] sandbox_tmp_mb (expected 1..=1048576)",
+            ));
+        }
         if let Some(n) = self.fast_promote_seconds
             && n > 86_400
         {
@@ -163,15 +208,29 @@ impl LocalConfig {
         if self.exclusive_lanes.iter().any(|l| !crate::cli::name(l)) {
             return Err(usage("invalid lane name in [local] exclusive_lanes"));
         }
+        if self
+            .sandbox_rw
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 4096 || p.chars().any(char::is_control))
+        {
+            return Err(usage("invalid path in [local] sandbox_rw"));
+        }
         Ok(())
     }
     pub fn is_exclusive(&self, lane: &str) -> bool {
         self.exclusive_lanes.iter().any(|l| l == lane)
     }
+    pub fn has_disk_guard(&self) -> bool {
+        self.stop_disk_gb.is_some_and(|v| v > 0.0)
+            || self.max_disk_write_gb.is_some_and(|v| v > 0.0)
+            || self.min_btrfs_unallocated_gb.is_some_and(|v| v > 0.0)
+            || self.max_btrfs_meta_pct.is_some()
+    }
     pub fn has_runtime_guard(&self) -> bool {
         self.pause_temp_c.is_some()
             || self.stop_temp_c.is_some()
             || self.stop_mem_gb.is_some_and(|m| m > 0.0)
+            || self.has_disk_guard()
     }
     pub fn effective_resume_temp(&self) -> Option<f64> {
         self.pause_temp_c
